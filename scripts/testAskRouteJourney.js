@@ -43,6 +43,11 @@ function harness(movies, fixtures = {}) {
       const schema = body.text.format.name;
       if (schema === 'reelbot_contextual_answer_v1') return response({ answer: 'The director is Fixture Director.', confidence: 'high', follow_ups: [] });
       assert.equal(schema, 'reelbot_pick_decision_v6');
+      if (body.model === 'gpt-6-luna') {
+        if (fixtures.primaryFailure === 'error') throw new Error('Synthetic primary outage');
+        if (fixtures.primaryFailure === 'incomplete') return { data: { status: 'incomplete' } };
+        if (fixtures.primaryFailure === 'invalid') return { data: { output_text: 'not JSON' } };
+      }
       if (failRanking) throw new Error('Synthetic provider outage');
       const userText = body.input[1].content[0].text;
       const candidates = userText.split('\n').filter(line => line.startsWith('{') && line.includes('"id":')).map(line => JSON.parse(line));
@@ -193,12 +198,30 @@ test('actual Ask route tries bounded model fallback then returns retryable 503 o
   assert.equal(result.payload.recommendation, undefined, 'No metadata-only fabricated recommendation');
   const calls = h.calls.filter(x => x.method === 'POST');
   assert.equal(calls.length, 2);
-  assert.equal(calls[1].body.model, 'gpt-5-mini');
+  assert.equal(calls[1].body.model, 'gpt-6.1-terra');
   assert.notEqual(calls[0].body.model, calls[1].body.model);
   assert.deepEqual(h.unexpected, []);
   assert.equal(h.errors.length, 1);
   assert.match(h.errors[0][1], /Synthetic provider outage/);
 });
+
+for (const primaryFailure of ['error', 'incomplete', 'invalid']) {
+  test(`actual Ask route recovers through Terra after primary ${primaryFailure}`, async () => {
+    const h = harness({1: movie(1, 89), 2: movie(2, 91, [878,53,27]), 3: movie(3, 112)}, {primaryFailure});
+    const result = await h.ask('An adult sci-fi thriller under 100 minutes, no horror');
+    assert.equal(result.status, 200);
+    assert.equal(result.payload.recommendation.primary.id, 1);
+    assert.equal(result.payload.recommendation.primary.runtime, 89);
+    assert.deepEqual(result.payload.recommendation.alternates, []);
+    const calls = h.calls.filter(call => call.method === 'POST');
+    assert.deepEqual(calls.map(call => call.body.model), ['gpt-6-luna', 'gpt-6.1-terra']);
+    assert.equal(calls[1].body.text.format.strict, true);
+    assert.equal(calls[1].body.reasoning.effort, 'low');
+    assert.equal(calls[1].body.tools, undefined);
+    assert.deepEqual(h.unexpected, []);
+    assert.deepEqual(h.errors, []);
+  });
+}
 
 test('seen feedback replaces the film, but compound questions answer without changing the search', async () => {
   const h = harness({1: movie(1,95),2:movie(2,85),3:movie(3,80,[878,53,27]),4:movie(4,120)});

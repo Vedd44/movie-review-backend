@@ -3874,7 +3874,7 @@ const safeJsonParse = (value) => {
   }
 };
 
-const OPENAI_FALLBACK_MODEL = "gpt-5-mini";
+const OPENAI_FALLBACK_MODEL = "gpt-6.1-terra";
 const getModelForEndpoint = (type = "reco") => MODELS[type] || MODELS.reco || OPENAI_FALLBACK_MODEL;
 const isReasoningModel = (model = "") => /^gpt-(?:5|6)/i.test(String(model || ""));
 const getReasoningEffort = (model = "") => {
