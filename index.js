@@ -1,6 +1,6 @@
 require("dotenv").config();
 const { createHash } = require("node:crypto");
-const { passesRecommendationContract, recommendationCacheScope, needsVerifiedContentGuide } = require("./ai/recommendationContract");
+const { passesRecommendationContract, recommendationCacheScope, needsVerifiedContentGuide, isThrillerDocumentaryRequest, thrillerDocumentaryGenreIds, hasThrillerExperienceCheck } = require("./ai/recommendationContract");
 const { normalizeWatchedAt, getWatchCooldownIds, getWatchedMovieAdjustment, isExplicitRewatchRequest, isExplicitUnseenRequest } = require("./ai/watchHistoryPolicy");
 const express = require("express");
 const { timingMiddleware, measureStage, finishTiming, markRecovery } = require("./ai/requestTiming");
@@ -4463,6 +4463,14 @@ const generatePickPayload = async (rawPreferences = {}) => {
   const refinement = normalizePickRefinement(rawPreferences.refinement);
   const allowTimeConstraintFallback = rawPreferences.time_constraint_fallback_mode === "relaxed";
   let resolvedIntent = await measureStage("intent", () => hydrateResolvedIntent(preferences, rawPreferences));
+  const thrillerDocumentary = isThrillerDocumentaryRequest(preferences.prompt);
+  if (thrillerDocumentary) {
+    // Repair snapshots from before the documentary/experience distinction.
+    resolvedIntent.hard_filters = { ...resolvedIntent.hard_filters,
+      required_genre_ids: thrillerDocumentaryGenreIds(resolvedIntent.hard_filters.required_genre_ids),
+      genre_match: "all",
+    };
+  }
   resolvedIntent.plot_constraints = extractPlotConstraints(preferences.prompt);
   if (rawPreferences.person_context) resolvedIntent.person_context = rawPreferences.person_context;
   ensureTimeConstraintFilter(resolvedIntent, preferences.prompt);
@@ -4712,22 +4720,24 @@ const generatePickPayload = async (rawPreferences = {}) => {
   const rescuePrimary = rescueRankingEntries[0]?.movie || null;
   const rescueBackups = rescueRankingEntries.slice(1, 5).map((entry) => entry.movie);
 
-  const rankedPrimaryCandidate = isSupportedDecision(aiRanking?.primary) ? movieLookup.get(aiRanking.primary.id) : null;
+  const supportsRequest = entry => isSupportedDecision(entry)
+    && (!thrillerDocumentary || hasThrillerExperienceCheck(entry));
+  const rankedPrimaryCandidate = supportsRequest(aiRanking?.primary) ? movieLookup.get(aiRanking.primary.id) : null;
   const preferredPrimaryEntry = rankingSourceEntries.find((entry) => entry.movie?.id === rankedPrimaryCandidate?.id) || rankingSourceEntries[0] || rescueRankingEntries[0] || null;
   const canonicalPrimaryEntry = aiRanking ? preferredPrimaryEntry : (pickCanonicalPrimaryEntry(rankingSourceEntries, preferredPrimaryEntry, resolvedIntent) || preferredPrimaryEntry);
   const proposedPrimaryPick = canonicalPrimaryEntry?.movie || fallbackPrimary || rescuePrimary;
-  const primaryPick = (aiRanking && !rankedPrimaryCandidate) || isExplicitModelAbstention(aiRanking) || (proposedPrimaryPick && !isMovieValidForIntent(proposedPrimaryPick, resolvedIntent, promptBoosts, { final: true })) ? null : proposedPrimaryPick;
+  const primaryPick = ((aiRanking || thrillerDocumentary) && !rankedPrimaryCandidate) || isExplicitModelAbstention(aiRanking) || (proposedPrimaryPick && !isMovieValidForIntent(proposedPrimaryPick, resolvedIntent, promptBoosts, { final: true })) ? null : proposedPrimaryPick;
   const primaryRankingEntry = rankingSourceEntries.find((entry) => entry.movie.id === primaryPick?.id)
     || rescueRankingEntries.find((entry) => entry.movie.id === primaryPick?.id)
     || null;
   const trustedAlternateEntries = buildTrustedAlternateEntries([...rankingSourceEntries, ...rescueRankingEntries].filter(entry => isMovieValidForIntent(entry.movie, resolvedIntent, promptBoosts, { final: true })), primaryRankingEntry, resolvedIntent);
   const aiOrderedAlternateEntries = Array.isArray(aiRanking?.backups)
-    ? aiRanking.backups.filter(isSupportedDecision).map(entry => rankingSourceEntries.find(candidate => candidate.movie?.id === entry.id))
+    ? aiRanking.backups.filter(supportsRequest).map(entry => rankingSourceEntries.find(candidate => candidate.movie?.id === entry.id))
         .filter(entry => entry && entry.movie.id !== primaryPick?.id && isMovieValidForIntent(entry.movie, resolvedIntent, promptBoosts, { final: true }))
     : null;
   // A ranker may deliberately return fewer suitable alternatives. Do not pad
   // that decision with candidates it rejected for tone or audience fit.
-  const alternateSource = aiOrderedAlternateEntries || trustedAlternateEntries;
+  const alternateSource = aiOrderedAlternateEntries || (thrillerDocumentary ? [] : trustedAlternateEntries);
   const mergedAlternateEntries = alternateSource.filter((entry, index, list) => list.findIndex(other => other.movie.id === entry.movie.id) === index).slice(0, 3);
   const alternatePicks = mergedAlternateEntries.map((entry) => entry.movie);
 

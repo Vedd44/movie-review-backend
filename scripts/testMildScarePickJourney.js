@@ -13,7 +13,7 @@ const { test } = require('node:test');
 // not HTTP middleware, frontend, or live-model quality/latency QA.
 // Synthetic film and model evidence tests objective orchestration guarantees;
 // it makes no claim about subjective cinematic fit or generated prose quality.
-function harness(movies, { returnNoMatch = false, initialRankAbstains = false, discoveryFilms = [], hiddenIds = [] } = {}) {
+function harness(movies, { returnNoMatch = false, initialRankAbstains = false, discoveryFilms = [], hiddenIds = [], filterDiscoverGenres = false, supplyThrillerEvidence = true, omitApiKey = false } = {}) {
   const routes = new Map();
   const calls = [];
   const errors = [];
@@ -33,7 +33,17 @@ function harness(movies, { returnNoMatch = false, initialRankAbstains = false, d
       if (match && movies[match[1]]) return { data: movies[match[1]] };
       if (parsed.pathname === '/3/search/movie') return { data: { results: Object.values(movies).filter(movie=>movie.title===parsed.searchParams.get('query')) } };
       if (/^\/3\/search\/(person|keyword|collection)$/.test(parsed.pathname)) return { data: { results: [] } };
-      if (parsed.pathname === '/3/discover/movie' || /^\/3\/movie\/(popular|now_playing|upcoming|top_rated)$/.test(parsed.pathname) || parsed.pathname === '/3/trending/movie/week') return { data: { results: Object.values(movies).filter(movie=>!hiddenIds.includes(movie.id)), page: 1, total_pages: 1 } };
+      if (parsed.pathname === '/3/discover/movie' || /^\/3\/movie\/(popular|now_playing|upcoming|top_rated)$/.test(parsed.pathname) || parsed.pathname === '/3/trending/movie/week') {
+        let results = Object.values(movies).filter(movie=>!hiddenIds.includes(movie.id));
+        if (filterDiscoverGenres && parsed.pathname === '/3/discover/movie') {
+          const withGenres = String(parsed.searchParams.get('with_genres') || '');
+          const excluded = (parsed.searchParams.get('without_genres') || '').split(',').map(Number).filter(Boolean);
+          const required = withGenres.split(/[|,]/).map(Number).filter(Boolean);
+          results = results.filter(movie=>!excluded.some(id=>movie.genre_ids.includes(id))
+            && (!required.length || (withGenres.includes('|') ? required.some(id=>movie.genre_ids.includes(id)) : required.every(id=>movie.genre_ids.includes(id)))));
+        }
+        return { data: { results, page: 1, total_pages: 1 } };
+      }
       unexpected.push(url);
       throw new Error(`Unexpected offline GET: ${url}`);
     },
@@ -51,13 +61,18 @@ function harness(movies, { returnNoMatch = false, initialRankAbstains = false, d
       const candidates = userText.split('\n').filter(line => line.startsWith('{') && line.includes('"id":')).map(line => JSON.parse(line));
       assert.ok(candidates.length, 'Ranker sees actual filtered candidates');
       const entry = movie => ({ id: movie.id, reason: 'Synthetic evidence supplied by the offline provider fixture.', experience_fit: 'strong', premise_fit: 'central', requirement_checks: [{ requirement: 'Current request', status: 'supported', evidence: 'Synthetic test fixture' }] });
+      if (supplyThrillerEvidence && userText.includes("thriller documentary") && userText.includes("Thriller experience")) {
+        const valid = candidates.filter(candidate => movies[candidate.id]?.overview.includes('escapes in a race against time'));
+        const supported = movie => ({ ...entry(movie), requirement_checks: [{requirement:'Thriller experience',status:'supported',evidence:movies[movie.id].overview}] });
+        return response({primary:valid[0] ? supported(valid[0]) : null,backups:valid.slice(1).map(supported)});
+      }
       return response({ primary: entry(candidates[0]), backups: candidates.slice(1).map(entry) });
     },
   };
   function response(value) { return { data: { output_text: JSON.stringify(value) } }; }
   const context = vm.createContext({ URL, URLSearchParams, Buffer,
     console: { log() {}, warn() {}, error(...args) { errors.push(args); } },
-    process: { env: { OPENAI_API_KEY: 'offline-fixture', TMDB_API_KEY: 'offline-fixture' }, on() {} },
+    process: { env: { OPENAI_API_KEY: omitApiKey ? '' : 'offline-fixture', TMDB_API_KEY: 'offline-fixture' }, on() {} },
     setTimeout() { throw new Error('Unexpected timer'); }, clearTimeout() {},
     setInterval() { throw new Error('Unexpected interval'); },
   });
@@ -101,7 +116,7 @@ function harness(movies, { returnNoMatch = false, initialRankAbstains = false, d
 }
 function movie(id, genre_ids = [14,35]) {
   return { id, title: `Spooky Fixture ${id}`, runtime:90, genre_ids,
-    genres:genre_ids.map(id=>({id,name:({14:'Fantasy',35:'Comedy',9648:'Mystery',27:'Horror'})[id]})),
+    genres:genre_ids.map(id=>({id,name:({14:'Fantasy',35:'Comedy',53:'Thriller',80:'Crime',99:'Documentary',9648:'Mystery',27:'Horror'})[id]})),
     overview:'A grown-up supernatural comedy about a haunted house, friendly ghosts, and an eerie mystery. Witty macabre humor brings a spooky atmosphere without intense scares.',
     release_date:'1990-01-01', vote_count:5000, vote_average:7.5, popularity:50, adult:false,poster_path:'/fixture.jpg',
     keywords:{keywords:[]}, release_dates:{results:[{iso_3166_1:'US',release_dates:[{certification:'PG-13',type:4}]}]},
@@ -183,4 +198,49 @@ test('non-text current or factual viewing controls retain existing web discovery
     assert.ok(discoveries.length>0,JSON.stringify(extra));
     assert.ok(discoveries.every(c=>c.body.tool_choice?.type==='web_search'),JSON.stringify(extra));
   }
+});
+
+
+test('homepage thriller documentary retrieves a nonfiction suspense pick without a Thriller tag', async () => {
+  const suspense = 'A nonfiction investigation unfolds as its subject escapes in a race against time.';
+  const h = harness({
+    1: {...movie(1,[99,80]),overview:suspense},
+    2: {...movie(2,[53]),overview:suspense},
+    3: {...movie(3,[99]),overview:'A leisurely illustrated introduction to garden plants.'},
+    4: {...movie(4,[99,80]),overview:suspense,runtime:125},
+  },{filterDiscoverGenres:true});
+  const first = await h.pick('thriller documentary');
+  assert.equal(first.status,200);
+  assert.ok([1,4].includes(first.payload.primary?.id), 'Suspenseful documentary without co-tag can win');
+  assert.ok(!first.payload.candidate_pool_ids.includes(2),'Fiction is ineligible');
+  assert.ok(first.payload.alternates.every(item=>[1,4].includes(item.id)),'No unrelated documentary as a backup');
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,1,'No extra model call for a successful request');
+  assert.ok(h.calls.some(c=>c.method==='GET' && new URL(c.url).searchParams.get('with_genres')==='99'));
+  const shorter = await h.pick('thriller documentary under 100 minutes');
+  assert.equal(shorter.payload.primary?.id,1);
+  const swap = await h.pick('thriller documentary',first.payload);
+  assert.ok([1,4].includes(swap.payload.primary?.id));
+  assert.notEqual(swap.payload.primary?.id,first.payload.primary?.id);
+});
+
+test('documentary selection does not permit unsupported tone, even with matching tags', async () => {
+  const fixtures = {1:{...movie(1,[99,53]),overview:'An educational film about flower arrangements.'}};
+  for (const options of [{supplyThrillerEvidence:false},{omitApiKey:true}]) {
+    const h = harness(fixtures,{filterDiscoverGenres:true,...options});
+    const result = await h.pick('thriller documentary');
+    assert.equal(result.status,200);
+    assert.equal(result.payload.primary,null);
+    assert.deepEqual(result.payload.alternates,[]);
+  }
+});
+
+test('thriller documentary parsing preserves negation and unrelated genre combinations', () => {
+  const { parseReelbotIntent } = require('../ai/intentParser');
+  const hard = prompt => parseReelbotIntent(prompt).hard_filters;
+  assert.deepEqual(hard('documentary thrillers').required_genre_ids,[99]);
+  assert.deepEqual(hard('thriller or documentary').required_genre_ids,[53,99]);
+  assert.equal(hard('thriller or documentary').genre_match,'any');
+  assert.ok(hard('thriller, no documentaries').exclude_genre_ids.includes(99));
+  assert.ok(hard('not a thriller documentary').exclude_genre_ids.includes(53));
+  assert.deepEqual(hard('science fiction thriller').required_genre_ids,[53,878]);
 });

@@ -1,6 +1,7 @@
 const { getFullReelbotFrameworkText } = require("../reelbotPrinciples");
 const { RUBRICS } = require("../recommendationRubrics");
 const {normalizeCluePrompt} = require('../../src/ask/plotClues');
+const { isThrillerDocumentaryRequest } = require("../recommendationContract");
 const { getMildScareProfile } = require('../mildScareProfile');
 
 const stableStringify = (value) => {
@@ -100,6 +101,9 @@ const buildPickRankerPrompts = ({ preferences, intent, candidates }) => {
       "4. Reward audience fit, context fit, tone fit, pacing fit, emotional fit, accessibility fit, prompt fidelity, and non-obviousness.",
       "5. Prefer clear fit tradeoffs over prestige language or famous defaults.",
       "6. Soft preferences may allow an adjacent fit, but a core plot clue may not: a film that fails the essential premise is not a recommendation. Do not explain away a core mismatch in public copy.",
+      ...(isThrillerDocumentaryRequest(intent.raw_prompt || preferences.prompt) ? [
+        "Thriller documentary: require actual nonfiction documentary form and sustained tension as the central viewing experience. A Crime or Thriller catalog tag, an upsetting topic, or isolated danger is not proof of suspense. For each pick and backup, include a supported requirement check named exactly 'Thriller experience' with a concrete film-specific reason (such as unfolding uncertainty or escalating stakes) and mark experience_fit strong only when the experience is supported. If not supported, do not recommend it.",
+      ] : []),
       "6a. Scores and fit labels never override a core plot contradiction. Choose a supplied candidate only when the actual evidence supports the core request; otherwise abstain.",
       "7. When the prompt contains situational context such as kids, parents, low-stress, background watch, immersive, awards, or country/location intent, let that context outrank vague semantic similarity.",
       "8. For family-safe or sick-day contexts, prioritize emotional safety and clarity over prestige, darkness, or edge.",

@@ -1,4 +1,5 @@
 const { buildQueryExpansion } = require("./queryExpansion");
+const { isThrillerDocumentaryRequest } = require("./recommendationContract");
 const { getMildScareProfile } = require("./mildScareProfile");
 
 const compact = (value = "") => String(value || "").replace(/\s+/g, " ").trim();
@@ -346,6 +347,17 @@ const resolveExpandedRecommendationCandidates = async ({
       ? { sort_by: "popularity.desc" }
       : { sort_by: "vote_average.desc", "vote_count.gte": 1000, "vote_count.lte": 10000 },
   ];
+  if (isThrillerDocumentaryRequest(plan.prompt) && requestedGenres.includes(99) && !plan.family_safe_bias) {
+    // Keep the three-call budget. Include nonfiction beyond dual-tagged films;
+    // crime and thriller tags select promising pools, not tone verification.
+    const documentaryGenres = requestedGenres.join(",");
+    const targetedGenres = id => [...new Set([...requestedGenres, id])].join(",");
+    catalogVariants = [
+      { sort_by: "vote_count.desc", with_genres: targetedGenres(53), "vote_count.gte": 30 },
+      { sort_by: "vote_count.desc", with_genres: targetedGenres(80), "vote_count.gte": 75 },
+      { sort_by: "vote_count.desc", with_genres: documentaryGenres },
+    ].filter(variant => !String(variant.with_genres).split(",").some(id => (hard.exclude_genre_ids || []).includes(Number(id))));
+  }
   const mildScareCatalog = plan.mild_scare_profile.active && !plan.family_safe_bias;
   let mildScareKeyword = null;
   if (mildScareCatalog) {

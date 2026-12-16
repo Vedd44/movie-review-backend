@@ -1,5 +1,5 @@
 const { trimEntityQualifier } = require("./entityPrompt");
-const { explicitGenreIds, explicitExcludedGenreIds, explicitGenreMatch } = require("./recommendationContract");
+const { explicitGenreIds, explicitExcludedGenreIds, explicitGenreMatch, isThrillerDocumentaryRequest, thrillerDocumentaryGenreIds } = require("./recommendationContract");
 const { getMatchedRubricKeys } = require("./recommendationRubrics");
 const { getAudienceIntentSignals } = require("./audienceSignals");
 const { detectStructuredQuery } = require("./queryInterpreter");
@@ -489,7 +489,7 @@ const parseReelbotIntent = (prompt = "") => {
     constraints,
     hard_filters: {
     family_safe_only: Boolean(audienceSignals.guardrails.child_family_safe),
-    required_genre_ids: explicitGenreIds(rawPrompt),
+    required_genre_ids: isThrillerDocumentaryRequest(rawPrompt) ? thrillerDocumentaryGenreIds(explicitGenreIds(rawPrompt)) : explicitGenreIds(rawPrompt),
     genre_match: explicitGenreMatch(rawPrompt),
     max_runtime_minutes: runtimeCommitment.strength === "hard" ? runtimeCommitment.max_runtime_minutes : null,
     min_runtime_minutes: runtimeCommitment.min_runtime_minutes,

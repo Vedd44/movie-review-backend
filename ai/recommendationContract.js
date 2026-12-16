@@ -28,6 +28,20 @@ const explicitGenreMatch = prompt => {
  return mentions.some((mention,index)=>index>0 && /^[\s,]*(?:or|and\/or)\s+(?:an?\s+)?$/i.test(String(prompt).slice(mentions[index-1].end,mention.index)))?'any':'all';
 };
 
+// In this compound noun, documentary is the format and thriller is the
+// experience. TMDB need not assign both genres to a suspenseful documentary.
+const isThrillerDocumentaryRequest = (prompt = '') => {
+  const titles = genreMentions(prompt).filter(({id}) => id === 53 || id === 99);
+  if (titles.length !== 2 || titles.some(({excluded}) => excluded) || explicitGenreMatch(prompt) === 'any') return false;
+  const [first, second] = titles.sort((a,b)=>a.index-b.index);
+  if (first.id === second.id) return false;
+  return /^(?:thrillers?[- ]+documentar(?:y|ies)|documentar(?:y|ies)[- ]+thrillers?)\b/i.test(String(prompt).slice(first.index));
+};
+const thrillerDocumentaryGenreIds = (existing = []) => [...new Set([...existing.filter(id=>id!==53), 99])];
+const hasThrillerExperienceCheck = entry => Boolean(entry?.experience_fit === 'strong' && Array.isArray(entry.requirement_checks)
+  && entry.requirement_checks.some(check => /^thriller experience$/i.test(String(check.requirement || '').trim())
+    && check.status === 'supported' && String(check.evidence || '').trim()));
+
 // TMDB synopses and our estimated tone signals cannot verify scene-level absences.
 const needsVerifiedContentGuide = (prompt = '') => /\b(?:no|zero|without any)\s+(?:scary|frightening|violent|sexual)\s+(?:scenes|content)\b|\b(?:zero|absolutely no)\s+(?:violence|nudity|scares)\b/i.test(prompt);
 
@@ -68,4 +82,4 @@ const recommendationCacheScope = (request = {}, intent = {}) => JSON.stringify({
   previous: request.last_pick_title || '',
 });
 
-module.exports = { explicitGenreIds, explicitExcludedGenreIds, explicitGenreMatch, passesRecommendationContract, recommendationCacheScope, needsVerifiedContentGuide };
+module.exports = { explicitGenreIds, explicitExcludedGenreIds, explicitGenreMatch, isThrillerDocumentaryRequest, thrillerDocumentaryGenreIds, hasThrillerExperienceCheck, passesRecommendationContract, recommendationCacheScope, needsVerifiedContentGuide };
