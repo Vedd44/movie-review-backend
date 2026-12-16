@@ -244,3 +244,20 @@ test('thriller documentary parsing preserves negation and unrelated genre combin
   assert.ok(hard('not a thriller documentary').exclude_genre_ids.includes(53));
   assert.deepEqual(hard('science fiction thriller').required_genre_ids,[53,878]);
 });
+
+test('bare thriller documentary keeps factual candidate evidence and the output contract', async()=>{
+  const h=harness({1:{...movie(1,[99,80]),overview:'The subject escapes in a race against time.'}});
+  const response=await h.pick('thriller documentary');
+  assert.equal(response.payload.primary?.id,1);
+  const model=h.calls.find(c=>c.body?.text.format.name==='reelbot_pick_decision_v6')?.body;
+  assert.ok(model);
+  const userText=model.input[1].content[0].text;
+  const [candidate]=userText.split('\n').filter(l=>l.startsWith('{') && l.includes('"id":')).map(JSON.parse);
+  assert.deepEqual(candidate,{genres:['Documentary','Crime'],id:1,overview:'The subject escapes in a race against time.',release_year:1990,runtime:90,title:'Spooky Fixture 1'});
+  assert.match(userText,/Thriller experience/);
+  const withConstraint=await h.pick('thriller documentary under 100 minutes');
+  assert.equal(withConstraint.payload.primary?.id,1);
+  assert.equal(withConstraint.payload.resolved_intent.hard_filters.max_runtime_minutes,99);
+  const lastModel=h.calls.filter(c=>c.body?.text.format.name==='reelbot_pick_decision_v6').at(-1)?.body;
+  assert.match(lastModel.input[1].content[0].text,/"derived_signals"/);
+});

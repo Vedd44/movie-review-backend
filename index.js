@@ -4160,10 +4160,36 @@ const rankCandidatesWithOpenAI = async (preferences, intent, candidates) => {
     return null;
   }
 
+  // A bare nonfiction/suspense request doesn't need the full set of derived
+  // scores for children, warmth, franchises, language, or historical taste.
+  // Keep the same shortlist, actual film evidence, model and output contract.
+  // Requests with extra constraints and all refinements retain full context.
+  const compactDocumentary = /^\s*(?:thriller documentar(?:y|ies)|documentary thrillers?)[.!?]?\s*$/i.test(preferences.prompt || "")
+    && isThrillerDocumentaryRequest(preferences.prompt)
+    && preferences.source === "library" && preferences.view === "popular"
+    && preferences.genre === "all" && preferences.mood === "all"
+    && preferences.runtime === "any" && preferences.company === "any"
+    && !preferences.include_theatrical && !preferences.variation_focus && !preferences.last_pick_title
+    && preferences.request_mode !== "swap" && !String(intent.lane_key || "").includes(":refine:")
+    && !intent.guardrails?.child_family_safe && !intent.plot_constraints?.length && !intent.person_context
+    && !intent.hard_filters?.max_runtime_minutes && !intent.hard_filters?.time_constraint
+    && !intent.hard_filters?.exclude_genre_ids?.length
+    && (intent.hard_filters?.required_genre_ids || []).every(id => id === 99);
   const prompts = buildPickDecisionPrompts({
     preferences,
     intent,
-    candidates: candidates.map((movie) => buildCompactCandidate(movie, intent)),
+    compactDocumentary,
+    candidates: compactDocumentary
+      ? candidates.map(movie => ({
+          id: movie.id,
+          title: movie.title,
+          release_year: movie.release_date ? Number(movie.release_date.slice(0, 4)) || null : null,
+          runtime: movie.runtime || null,
+          genres: movie.genre_names || [],
+          overview: truncateText(movie.overview || "", 360),
+          ...(movie.discovery_evidence?.length ? {discovery_evidence: movie.discovery_evidence} : {}),
+        }))
+      : candidates.map((movie) => buildCompactCandidate(movie, intent)),
   });
 
   return measureStage("ranking_model", () => callStructuredOpenAI({
