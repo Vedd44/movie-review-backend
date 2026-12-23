@@ -28,11 +28,11 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     bucket.tokens -= 1;
     return 0;
   }
-  function send(res, value) {
-    res.set('Cache-Control', value.status === 200
+  function send(res, value, stale = false) {
+    res.set('Cache-Control', stale ? 'public, max-age=0, s-maxage=60' : value.status === 200
       ? 'public, max-age=0, s-maxage=21600, stale-while-revalidate=3600'
       : 'public, max-age=0, s-maxage=300');
-    res.set('X-ReelBot-Catalog-Cache', 'HIT');
+    res.set('X-ReelBot-Catalog-Cache', stale ? 'STALE' : 'HIT');
     return res.status(value.status).json(value.body);
   }
   return async function catalogProtection(req, res, next) {
@@ -47,14 +47,18 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const key = `${kind}:${req.path}`;
     const value = cache.get(key);
     if (value && value.expires > now()) return send(res, value);
-    cache.delete(key);
+    // Keep successful public metadata in the existing bounded cache for a six-hour overload grace period.
+    const stale = kind === 'metadata' && value?.status === 200 && value.expires + 6 * 3600000 > now() ? value : null;
+    if (!stale) cache.delete(key);
     if (pending.has(key)) {
       const result = await pending.get(key);
       if (result) return send(res, result);
+      if (stale && stale.expires + 6 * 3600000 > now()) return send(res, stale, true);
       // Do not start another lookup when the first upstream attempt failed.
       return res.status(503).set('Cache-Control', 'no-store').set('Retry-After', '60').json({error:'Movie details temporarily unavailable'});
     }
     const retry = reserve(kind);
+    if (retry && stale) return send(res, stale, true);
     if (retry) return res.status(429).set('Cache-Control', 'no-store').set('Retry-After', String(retry)).json({error:'Please try again shortly', retry_after_seconds:retry});
     let settle;
     const operation = new Promise(resolve => { settle = resolve; });

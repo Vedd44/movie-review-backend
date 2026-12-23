@@ -73,3 +73,57 @@ test('retry hint preserves a long admission delay without relaxing the limit', a
  assert.equal((await request('/movies/2')).status,429);
  assert.equal((await request('/movies/1')).status,200);
 });
+test('serves bounded stale metadata only when admission rejects', async t => {
+    let time = 0, calls = 0;
+    const request = await fixture(t, {now:()=>time, ttl:100, metadataBurst:1, metadataPerHour:1}, (req,res)=>{calls++;res.json({id:req.params.id});});
+    assert.equal((await request('/movies/1?view=metadata')).status, 200);
+    time = 101;
+    const stale = await request('/movies/1?view=metadata');
+    assert.equal(stale.status, 200);
+    assert.deepEqual(await stale.json(), {id:'1'});
+    assert.equal(stale.headers.get('x-reelbot-catalog-cache'), 'STALE');
+    assert.equal(stale.headers.get('cache-control'), 'public, max-age=0, s-maxage=60');
+    assert.equal(calls, 1);
+    assert.equal((await request('/movies/2?view=metadata')).status, 429);
+    time = 6 * 3600000 + 101;
+    assert.equal((await request('/movies/2?view=metadata')).status, 200);
+    assert.equal((await request('/movies/1?view=metadata')).status, 429);
+    assert.equal(calls, 2);
+});
+test('expired detail and 404 entries do not fall back to stale', async t => {
+    let time = 0;
+    const detail = await fixture(t, {now:()=>time, ttl:100, burst:1, detailPerHour:1}, (req,res)=>res.json({id:req.params.id}));
+    const missing = await fixture(t, {now:()=>time, metadataBurst:1, metadataPerHour:1}, (req,res)=>res.status(404).json({error:'Not found'}));
+    assert.equal((await detail('/movies/1')).status, 200);
+    assert.equal((await missing('/movies/404?view=metadata')).status, 404);
+    time = 300001;
+    const deniedDetail = await detail('/movies/1');
+    const deniedMissing = await missing('/movies/404?view=metadata');
+    assert.equal(deniedDetail.status, 429);
+    assert.equal(deniedMissing.status, 429);
+    assert.equal(deniedDetail.headers.get('cache-control'), 'no-store');
+    assert.equal(deniedMissing.headers.get('cache-control'), 'no-store');
+    });
+test('coalesced failed lookup can use bounded stale metadata', async t => {
+    let time = 0, calls = 0, fail = false, started, unblock;
+    const entered = new Promise(resolve => { started = resolve; });
+    const gate = new Promise(resolve => { unblock = resolve; });
+    const request = await fixture(t, {now:()=>time, ttl:100, metadataBurst:2}, async (req,res)=>{
+        calls++;
+        if (fail) { started(); await gate; return res.status(503).json({error:'upstream'}); }
+        res.json({id:req.params.id});
+    });
+    assert.equal((await request('/movies/1?view=metadata')).status, 200);
+    time = 101; fail = true;
+    const first = request('/movies/1?view=metadata');
+    await entered;
+    const second = request('/movies/1?view=metadata');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    unblock();
+    assert.equal((await first).status, 503);
+    const fallback = await second;
+    assert.equal(fallback.status, 200);
+    assert.equal(fallback.headers.get('x-reelbot-catalog-cache'), 'STALE');
+    assert.deepEqual(await fallback.json(), {id:'1'});
+    assert.equal(calls, 2);
+});
