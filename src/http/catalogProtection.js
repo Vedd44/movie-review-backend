@@ -4,7 +4,7 @@ const catalogAliases = require('../catalogAliases.json');
 // Public metadata has its own capacity for a full ~4,000-page sitemap crawl;
 // interactive detail reads retain the smaller budget and concurrency protection.
 function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 * 3600000,
-  metadataPerHour = 6000, detailPerHour = 1200, burst = 60, metadataBurst = 6000, maxPending = 20, metadataReserved = 4, aliases = catalogAliases } = {}) {
+  metadataPerHour = 6000, detailPerHour = 1200, burst = 60, metadataBurst = 6000, maxPending = 20, metadataReserved = 4, aliases = catalogAliases, reportLimited = null } = {}) {
   const movieTitleAliases = new Map();
   for (const [path, target] of Object.entries(aliases)) {
     if (!path.startsWith('/movies/resolve/')) continue;
@@ -15,6 +15,23 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
   const cache = new Map();
   const pending = new Map();
   const buckets = new Map();
+  const admissionReports = new Map();
+  function noteAdmissionLimit(kind, reason, pendingCount, detailPending, time) {
+    if (!reportLimited) return;
+    const key = `${kind}:${reason}`;
+    const report = admissionReports.get(key) || { lastAt: -Infinity, count: 0 };
+    report.count += 1;
+    admissionReports.set(key, report);
+    if (time - report.lastAt < 60_000) return;
+    const count = report.count;
+    report.count = 0;
+    report.lastAt = time;
+    try {
+      reportLimited({ kind, reason, count, pending: pendingCount, detailPending });
+    } catch (_) {
+      // Diagnostics should never change admission behavior.
+    }
+  }
   function reserve(kind) {
     const time = now();
     const rate = (kind === 'metadata' ? metadataPerHour : detailPerHour) / 3600000;
@@ -24,7 +41,12 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     bucket.updated = time;
     buckets.set(kind, bucket);
     const detailPending = [...pending.keys()].filter(key => key.startsWith('detail:')).length;
-    if (bucket.tokens < 1 || pending.size >= maxPending || (kind === 'detail' && detailPending >= maxPending - metadataReserved)) return Math.max(1, Math.ceil((1 - bucket.tokens) / rate / 1000));
+    const tokensExhausted = bucket.tokens < 1;
+    const concurrencyExhausted = pending.size >= maxPending || (kind === 'detail' && detailPending >= maxPending - metadataReserved);
+    if (tokensExhausted || concurrencyExhausted) {
+      noteAdmissionLimit(kind, tokensExhausted ? (concurrencyExhausted ? 'both' : 'tokens') : 'concurrency', pending.size, detailPending, time);
+      return Math.max(1, Math.ceil((1 - bucket.tokens) / rate / 1000));
+    }
     bucket.tokens -= 1;
     return 0;
   }
@@ -41,8 +63,9 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     // Our editorial catalogue already has verified immutable IDs. Route those
     // slugs directly, including punctuation and alternate English titles that
     // upstream title search does not reliably find. Keep query parameters.
-    const knownPath = aliases[req.path] || movieTitleAliases.get(req.path.replace(/-\d{4}$/, ''));
-    if (knownPath) req.url = knownPath + req.url.slice(req.path.length);
+    const requestedPath = req.path;
+    const knownPath = aliases[requestedPath] || movieTitleAliases.get(requestedPath.replace(/-\d{4}$/, ''));
+    if (knownPath) req.url = knownPath + req.url.slice(requestedPath.length);
     const kind = req.query.view === 'metadata' ? 'metadata' : 'detail';
     const key = `${kind}:${req.path}`;
     const value = cache.get(key);
@@ -69,13 +92,19 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       if ([200,404].includes(res.statusCode)) {
         result = { status: res.statusCode, body, expires: now() + (res.statusCode === 404 ? 300000 : ttl) };
         cache.set(key, result);
-        // Populate both sides of the canonical redirect in one lookup. Crawlers
-        // must not spend another token or search request following that redirect.
-        if (kind === 'metadata' && res.statusCode === 200 && body?.id && body?.canonical_slug) {
-          const aliases = req.path.startsWith('/movies/')
-            ? [`/movies/${body.id}`, `/movies/resolve/${body.canonical_slug}`]
-            : [`/person/${body.id}`, `/people/resolve/${body.canonical_slug}`];
-          for (const alias of aliases) cache.set(`metadata:${alias}`, result);
+        // Reuse a successful movie payload across exact canonical and ID URLs,
+        // but never reuse one view's data or budget for another view.
+        const movieRequest = req.path.startsWith('/movies/');
+        if ((movieRequest || kind === 'metadata') && res.statusCode === 200 && Number.isSafeInteger(body?.id) &&
+            body.id > 0 && /^[a-z0-9][a-z0-9-]*$/.test(body?.canonical_slug || '')) {
+          const idPath = movieRequest ? `/movies/${body.id}` : `/person/${body.id}`;
+          const slugPath = movieRequest ? `/movies/resolve/${body.canonical_slug}` : `/people/resolve/${body.canonical_slug}`;
+          cache.set(`${kind}:${idPath}`, result);
+          // A title/year slug may refer to more than one film. A numeric
+          // detail response must never take over that slug from the resolver.
+          if (kind === 'metadata' || requestedPath === slugPath || aliases[slugPath] === idPath) {
+            cache.set(`${kind}:${slugPath}`, result);
+          }
         }
         while (cache.size > maxEntries) cache.delete(cache.keys().next().value);
         res.set('Cache-Control', res.statusCode === 200

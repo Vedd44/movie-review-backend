@@ -405,7 +405,7 @@ console.log(`Streaming Availability API key present: ${STREAMING_AVAILABILITY_AP
 app.use(cors());
 // Compression skips streaming responses so recommendation progress remains immediate.
 app.use(compression({ filter: (req, res) => !String(res.getHeader("Content-Type") || "").includes("text/event-stream") && compression.filter(req, res) }));
-app.use(createCatalogProtection());
+app.use(createCatalogProtection({ reportLimited: report => console.warn("catalog_admission_limited", JSON.stringify(report)) }));
 app.use(express.json());
 
 const fetchSupabaseUser = async (accessToken = "") => {
@@ -6508,6 +6508,7 @@ app.get("/movies/watch-providers", async (req, res) => {
         const availability = normalizeWatchProviders(watchProviderPayload);
         return {
           id: movieId,
+          backdrop_path: moviePayload.backdrop_path || null,
           watch_providers: availability,
           provider_badges: buildProviderBadges(availability),
           availability_status: buildAvailabilityStatus(moviePayload, availability),
@@ -6564,18 +6565,14 @@ const fetchMovieDetailPayload = async (movieId, { includeStreamingAvailability =
       "us"
     );
   }
-  const people = [normalizedMovie.director_credit, ...(normalizedMovie.top_cast_credits || [])].filter((person) => person?.id && person?.name);
-  const canonicalSlugs = await Promise.all(people.map((person) => resolveCanonicalPersonSlug(person)));
-  const personSlugMap = new Map(people.map((person, index) => [person.id, canonicalSlugs[index]]));
-  people.forEach((person, index) => rememberPersonForSitemap({ ...person, canonical_slug: canonicalSlugs[index] }));
-
-  if (normalizedMovie.director_credit?.id) {
-    normalizedMovie.director_credit.canonical_slug = personSlugMap.get(normalizedMovie.director_credit.id);
+  // Credits' immutable IDs already support canonical person redirects. Do
+  // not make the full movie page wait for six unrelated name searches.
+  for (const person of [normalizedMovie.director_credit, ...(normalizedMovie.top_cast_credits || [])]) {
+    if (!person?.id || !person?.name) continue;
+    person.canonical_path = `/person/${person.id}`;
+    // Older frontend bundles still consume canonical_slug.
+    person.canonical_slug = getPersonSlug(person, { disambiguate: true });
   }
-  normalizedMovie.top_cast_credits = (normalizedMovie.top_cast_credits || []).map((person) => ({
-    ...person,
-    canonical_slug: personSlugMap.get(person.id) || getPersonSlug(person),
-  }));
   return normalizedMovie;
 };
 

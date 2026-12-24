@@ -127,3 +127,59 @@ test('coalesced failed lookup can use bounded stale metadata', async t => {
     assert.deepEqual(await fallback.json(), {id:'1'});
     assert.equal(calls, 2);
 });
+
+test('limited requests retain the same response and emit bounded non-identifying diagnostics',async t=>{
+ let clock=0;
+ const events=[];
+ const logger=report=>events.push(report);
+ const request=await fixture(t,{now:()=>clock,burst:1,detailPerHour:1,reportLimited:logger},(req,res)=>res.json({id:Number(req.params.id),canonical_slug:'verified-film-2000'}));
+ assert.equal((await request('/movies/1')).status,200);
+ const hit=await request('/movies/1');
+ assert.equal(hit.headers.get('x-reelbot-catalog-cache'),'HIT');
+ assert.equal((await request('/movies/2')).status,429);
+ assert.equal((await request('/movies/2')).status,429);
+ assert.equal((await request('/movies/2?view=metadata')).status,200);
+ clock=60_000;
+ const denied=await request('/movies/3');
+ assert.equal(denied.status,429);
+ assert.deepEqual(await denied.json(),{error:'Please try again shortly',retry_after_seconds:3540});
+ assert.deepEqual(events,[
+  {kind:'detail',reason:'tokens',count:1,pending:0,detailPending:0},
+  {kind:'detail',reason:'tokens',count:2,pending:0,detailPending:0},
+ ]);
+});
+
+test('reports a detail concurrency rejection without consuming reserved metadata capacity',async t=>{
+ const app=express(),reports=[];
+ let release,entered;
+ const waiting=new Promise(resolve=>{release=resolve;});
+ const started=new Promise(resolve=>{entered=resolve;});
+ app.use(createCatalogProtection({maxPending:2,metadataReserved:1,aliases:{},now:()=>0,reportLimited:report=>reports.push(report)}));
+ app.get('/movies/:id',async(req,res)=>{if(!req.query.view){entered();await waiting;}res.json({id:Number(req.params.id)});});
+ const server=app.listen(0);t.after(()=>{release();server.close();});
+ const base=`http://127.0.0.1:${server.address().port}`;
+ const first=fetch(base+'/movies/1');await started;
+ assert.equal((await fetch(base+'/movies/2')).status,429);
+ assert.equal((await fetch(base+'/movies/2?view=metadata')).status,200);
+ assert.deepEqual(reports,[{kind:'detail',reason:'concurrency',count:1,pending:1,detailPending:1}]);
+ release();assert.equal((await first).status,200);
+});
+
+test('a numeric detail read cannot override an ambiguous title and year slug',async t=>{
+ const app=express();let resolutions=0;let lookups=0;
+ app.use(createCatalogProtection({aliases:{'/movies/resolve/approved-film-2000':'/movies/3'}}));
+ app.get('/movies/:id',(req,res)=>{lookups++;res.json({id:Number(req.params.id),canonical_slug:req.params.id==='3'?'approved-film-2000':'same-film-2000'});});
+ app.get('/movies/resolve/:slug',(req,res)=>{resolutions++;res.json({id:2,canonical_slug:req.params.slug});});
+ const server=app.listen(0);t.after(()=>server.close());
+ const base=`http://127.0.0.1:${server.address().port}`;
+ assert.equal((await (await fetch(base+'/movies/1')).json()).id,1);
+ assert.equal((await (await fetch(base+'/movies/resolve/same-film-2000')).json()).id,2);
+ const fromSlug=await fetch(base+'/movies/2');
+ assert.equal(fromSlug.headers.get('x-reelbot-catalog-cache'),'HIT');
+ assert.equal((await fromSlug.json()).id,2);
+ assert.equal((await (await fetch(base+'/movies/3')).json()).id,3);
+ const staticAlias=await fetch(base+'/movies/resolve/approved-film-2000');
+ assert.equal(staticAlias.headers.get('x-reelbot-catalog-cache'),'HIT');
+ assert.equal((await staticAlias.json()).id,3);
+ assert.equal(resolutions,1);assert.equal(lookups,2);
+});
