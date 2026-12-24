@@ -55,3 +55,27 @@ test('browser route rejects cross-site requests, crawlers and invalid IDs withou
  const bad=res();await handler(req('278oops','https://reelbot.movie'),bad);assert.equal(bad.code,400);
  assert.equal(calls,0);const good=res();await handler(req('278','https://reelbot.movie'),good);assert.equal(calls,1);assert.equal(good.body.availability.source,'watchmode');
 });
+
+test('a confirmed monthly cap cools down status checks across uncached movies, but not cached viewing links',async()=>{
+ const f=fixture();
+ await f.service.get(278);
+ const restarted=createWatchmodeService(f.args);
+ let exhausted=true, statusChecks=0, paidCalls=0;
+ f.args.httpClient.get=async(url,config)=>{
+  if (url.includes('/status/')) { statusChecks++;return {data:{quota:2500,quotaUsed:exhausted?2000:0}}; }
+  paidCalls++;
+  assert.deepEqual(config.params,{regions:'US'});
+  return {data:[source()]};
+ };
+ assert.equal(await restarted.get(679),null);
+ assert.equal(await restarted.get(600),null);
+ assert.equal(await restarted.get(601),null);
+ assert.equal((await restarted.get(278)).source,'watchmode');
+ f.advance(299999);
+ assert.equal(await restarted.get(602),null);
+ assert.equal(statusChecks,1);assert.equal(paidCalls,0);
+ exhausted=false; f.advance(1);
+ assert.equal((await restarted.get(679)).region,'US');
+ assert.equal(statusChecks,2);assert.equal(paidCalls,1);
+ assert.equal(f.records.get('budget.json').credits,4);
+});

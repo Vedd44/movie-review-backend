@@ -62,7 +62,10 @@ function createWatchmodeService({apiKey, httpClient, store, now = Date.now, dail
       const limit = Math.min(monthlyCredits, Math.max(0, quota - 100));
       if (used + 2 > limit) {
         log(`Watchmode fallback: monthly credit guard (${used}/${limit})`);
-        return remember(id,null,now()+300000);
+        // The provider quota is account-wide. Novel titles can wait for one
+        // status recheck without withholding previously verified cached links.
+        blockedUntil = now() + 300000;
+        return remember(id,null,blockedUntil);
       }
       await store.set('budget.json',{v:1,day,credits:spent+2});
       const response = await httpClient.get(`https://api.watchmode.com/v1/title/movie-${id}/sources/`,{...config,params:{regions:'US'}});

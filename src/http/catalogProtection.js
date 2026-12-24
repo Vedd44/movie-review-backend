@@ -16,23 +16,25 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
   const pending = new Map();
   const buckets = new Map();
   const admissionReports = new Map();
-  function noteAdmissionLimit(kind, reason, pendingCount, detailPending, time) {
+  function noteAdmissionLimit(kind, reason, pendingCount, detailPending, shape, time) {
     if (!reportLimited) return;
     const key = `${kind}:${reason}`;
-    const report = admissionReports.get(key) || { lastAt: -Infinity, count: 0 };
+    const report = admissionReports.get(key) || { lastAt: -Infinity, count: 0, routeMix: {} };
     report.count += 1;
+    report.routeMix[shape] = (report.routeMix[shape] || 0) + 1;
     admissionReports.set(key, report);
     if (time - report.lastAt < 60_000) return;
-    const count = report.count;
+    const { count, routeMix } = report;
     report.count = 0;
+    report.routeMix = {};
     report.lastAt = time;
     try {
-      reportLimited({ kind, reason, count, pending: pendingCount, detailPending });
+      reportLimited({ kind, reason, count, pending: pendingCount, detailPending, routeMix });
     } catch (_) {
       // Diagnostics should never change admission behavior.
     }
   }
-  function reserve(kind) {
+  function reserve(kind, shape) {
     const time = now();
     const rate = (kind === 'metadata' ? metadataPerHour : detailPerHour) / 3600000;
     const capacity = kind === 'metadata' ? metadataBurst : burst;
@@ -40,22 +42,27 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     bucket.tokens = Math.min(capacity, bucket.tokens + Math.max(0, time - bucket.updated) * rate);
     bucket.updated = time;
     buckets.set(kind, bucket);
-    const detailPending = [...pending.keys()].filter(key => key.startsWith('detail:')).length;
+    const detailPending = [...pending.values()].filter(entry => entry.kind === 'detail').length;
     const tokensExhausted = bucket.tokens < 1;
     const concurrencyExhausted = pending.size >= maxPending || (kind === 'detail' && detailPending >= maxPending - metadataReserved);
     if (tokensExhausted || concurrencyExhausted) {
-      noteAdmissionLimit(kind, tokensExhausted ? (concurrencyExhausted ? 'both' : 'tokens') : 'concurrency', pending.size, detailPending, time);
+      noteAdmissionLimit(kind, tokensExhausted ? (concurrencyExhausted ? 'both' : 'tokens') : 'concurrency', pending.size, detailPending, shape, time);
       return Math.max(1, Math.ceil((1 - bucket.tokens) / rate / 1000));
     }
     bucket.tokens -= 1;
     return 0;
   }
-  function send(res, value, stale = false) {
+  function send(res, value, stale = false, omitMovieOffers = false) {
     res.set('Cache-Control', stale ? 'public, max-age=0, s-maxage=60' : value.status === 200
       ? 'public, max-age=0, s-maxage=21600, stale-while-revalidate=3600'
       : 'public, max-age=0, s-maxage=300');
     res.set('X-ReelBot-Catalog-Cache', stale ? 'STALE' : 'HIT');
-    return res.status(value.status).json(value.body);
+    // A stale film record can keep credits and trailers available, but
+    // provider offers must come from the separate current availability path.
+    const body = stale && omitMovieOffers
+      ? { ...value.body, watch_providers: null, availability_status: null, catalog_stale: true }
+      : value.body;
+    return res.status(value.status).json(body);
   }
   return async function catalogProtection(req, res, next) {
     if (!['GET', 'HEAD'].includes(req.method)) return next();
@@ -67,25 +74,39 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const knownPath = aliases[requestedPath] || movieTitleAliases.get(requestedPath.replace(/-\d{4}$/, ''));
     if (knownPath) req.url = knownPath + req.url.slice(requestedPath.length);
     const kind = req.query.view === 'metadata' ? 'metadata' : 'detail';
-    const key = `${kind}:${req.path}`;
+    const movieRequest = req.path.startsWith('/movies/');
+    const shape = `${movieRequest ? 'movie' : 'person'}_${requestedPath.includes('/resolve/') ? 'slug' : 'id'}`;
+    // The two person routes/views return the same public profile. A novel
+    // request still consumes its original view budget; only reuse is shared.
+    const cacheKind = movieRequest ? kind : 'person';
+    const key = `${cacheKind}:${req.path}`;
     const value = cache.get(key);
     if (value && value.expires > now()) return send(res, value);
-    // Keep successful public metadata in the existing bounded cache for a six-hour overload grace period.
-    const stale = kind === 'metadata' && value?.status === 200 && value.expires + 6 * 3600000 > now() ? value : null;
-    if (!stale) cache.delete(key);
+    const movieOffers = movieRequest && kind === 'detail';
+    const cachedIdPath = Number.isSafeInteger(value?.body?.id) && value.body.id > 0
+      ? `/movies/${value.body.id}`
+      : null;
+    const exactCachedFilm = cachedIdPath !== null &&
+      (requestedPath === cachedIdPath || aliases[requestedPath] === cachedIdPath ||
+        requestedPath === `/movies/resolve/${value.body.canonical_slug}`);
+    // Only previously successful, bounded records survive overload. An
+    // unconfirmed slug, 404, or overnight-expired detail cannot become content.
+    const withinGrace = value?.status === 200 && value.expires + 6 * 3600000 > now();
+    const stale = withinGrace && (!movieOffers || exactCachedFilm) ? value : null;
+    if (!withinGrace) cache.delete(key);
     if (pending.has(key)) {
-      const result = await pending.get(key);
+      const result = await pending.get(key).operation;
       if (result) return send(res, result);
-      if (stale && stale.expires + 6 * 3600000 > now()) return send(res, stale, true);
+      if (stale && stale.expires + 6 * 3600000 > now()) return send(res, stale, true, movieOffers);
       // Do not start another lookup when the first upstream attempt failed.
       return res.status(503).set('Cache-Control', 'no-store').set('Retry-After', '60').json({error:'Movie details temporarily unavailable'});
     }
-    const retry = reserve(kind);
-    if (retry && stale) return send(res, stale, true);
+    const retry = reserve(kind, shape);
+    if (retry && stale) return send(res, stale, true, movieOffers);
     if (retry) return res.status(429).set('Cache-Control', 'no-store').set('Retry-After', String(retry)).json({error:'Please try again shortly', retry_after_seconds:retry});
     let settle;
     const operation = new Promise(resolve => { settle = resolve; });
-    pending.set(key, operation);
+    pending.set(key, { kind, operation });
     const originalJson = res.json;
     res.json = function(body) {
       let result = null;
@@ -94,16 +115,15 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
         cache.set(key, result);
         // Reuse a successful movie payload across exact canonical and ID URLs,
         // but never reuse one view's data or budget for another view.
-        const movieRequest = req.path.startsWith('/movies/');
-        if ((movieRequest || kind === 'metadata') && res.statusCode === 200 && Number.isSafeInteger(body?.id) &&
+        if (res.statusCode === 200 && Number.isSafeInteger(body?.id) &&
             body.id > 0 && /^[a-z0-9][a-z0-9-]*$/.test(body?.canonical_slug || '')) {
           const idPath = movieRequest ? `/movies/${body.id}` : `/person/${body.id}`;
           const slugPath = movieRequest ? `/movies/resolve/${body.canonical_slug}` : `/people/resolve/${body.canonical_slug}`;
-          cache.set(`${kind}:${idPath}`, result);
+          cache.set(`${cacheKind}:${idPath}`, result);
           // A title/year slug may refer to more than one film. A numeric
           // detail response must never take over that slug from the resolver.
           if (kind === 'metadata' || requestedPath === slugPath || aliases[slugPath] === idPath) {
-            cache.set(`${kind}:${slugPath}`, result);
+            cache.set(`${cacheKind}:${slugPath}`, result);
           }
         }
         while (cache.size > maxEntries) cache.delete(cache.keys().next().value);
@@ -115,7 +135,7 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       res.set('X-ReelBot-Catalog-Cache', 'MISS');
       return originalJson.call(this, body);
     };
-    res.once('close', () => { if (pending.get(key) === operation) { pending.delete(key); settle(null); } });
+    res.once('close', () => { if (pending.get(key)?.operation === operation) { pending.delete(key); settle(null); } });
     next();
   };
 }

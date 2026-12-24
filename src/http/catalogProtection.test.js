@@ -144,8 +144,8 @@ test('limited requests retain the same response and emit bounded non-identifying
  assert.equal(denied.status,429);
  assert.deepEqual(await denied.json(),{error:'Please try again shortly',retry_after_seconds:3540});
  assert.deepEqual(events,[
-  {kind:'detail',reason:'tokens',count:1,pending:0,detailPending:0},
-  {kind:'detail',reason:'tokens',count:2,pending:0,detailPending:0},
+  {kind:'detail',reason:'tokens',count:1,pending:0,detailPending:0,routeMix:{movie_id:1}},
+  {kind:'detail',reason:'tokens',count:2,pending:0,detailPending:0,routeMix:{movie_id:2}},
  ]);
 });
 
@@ -161,7 +161,7 @@ test('reports a detail concurrency rejection without consuming reserved metadata
  const first=fetch(base+'/movies/1');await started;
  assert.equal((await fetch(base+'/movies/2')).status,429);
  assert.equal((await fetch(base+'/movies/2?view=metadata')).status,200);
- assert.deepEqual(reports,[{kind:'detail',reason:'concurrency',count:1,pending:1,detailPending:1}]);
+ assert.deepEqual(reports,[{kind:'detail',reason:'concurrency',count:1,pending:1,detailPending:1,routeMix:{movie_id:1}}]);
  release();assert.equal((await first).status,200);
 });
 
@@ -182,4 +182,84 @@ test('a numeric detail read cannot override an ambiguous title and year slug',as
  assert.equal(staticAlias.headers.get('x-reelbot-catalog-cache'),'HIT');
  assert.equal((await staticAlias.json()).id,3);
  assert.equal(resolutions,1);assert.equal(lookups,2);
+});
+
+test('identical person views share pending, fresh and bounded stale records across token buckets',async t=>{
+ let clock=0, calls=0, release, entered;
+ const ready=new Promise(resolve=>{entered=resolve;});
+ const gate=new Promise(resolve=>{release=resolve;});
+ const app=express();
+ app.use(createCatalogProtection({now:()=>clock,ttl:100,burst:1,metadataBurst:1,detailPerHour:1,metadataPerHour:1, aliases:{}}));
+ app.get('/person/:id',async(req,res)=>{calls++;if(calls===1){entered();await gate;}res.json({id:Number(req.params.id),canonical_slug:'person-fixture',movie_credits:[{id:3}]});});
+ const server=app.listen(0);t.after(()=>{release();server.close();});
+ const base=`http://127.0.0.1:${server.address().port}`;
+ const detail=fetch(base+'/person/1');await ready;
+ const metadata=fetch(base+'/person/1?view=metadata');
+ release();
+ const [a,b]=await Promise.all([detail,metadata]);
+ assert.deepEqual(await a.json(),await b.json());assert.equal(calls,1);
+ // The coalesced request didn't spend a metadata token.
+ assert.equal((await fetch(base+'/person/2?view=metadata')).status,200);assert.equal(calls,2);
+ clock=101;
+ const stale=await fetch(base+'/person/1?view=metadata');
+ assert.equal(stale.headers.get('x-reelbot-catalog-cache'),'STALE');
+ assert.deepEqual(await stale.json(),{id:1,canonical_slug:'person-fixture',movie_credits:[{id:3}]});
+ const cold=await fetch(base+'/person/3');
+ assert.equal(cold.status,429);
+ assert.equal(calls,2);
+ clock=6*3600000+101;
+ assert.equal((await fetch(base+'/person/1')).headers.get('x-reelbot-catalog-cache'),'MISS');
+ assert.equal(calls,3);
+});
+
+test('warm exact movie detail survives throttling within existing stale window, without stale watch offers',async t=>{
+ let clock=0,calls=0;
+ const request=await fixture(t,{now:()=>clock,ttl:100,burst:1,detailPerHour:1},(req,res)=>{
+  calls++;
+  const id=Number(req.params.id);
+  res.json({id,canonical_slug:'verified-film-2000',title:'Verified Film',trailer:{key:'test'},watch_providers:{region:'US',subscription:[{name:'Fixture'}]},availability_status:{physical:true}});
+ });
+ const healthy=await request('/movies/1');assert.equal((await healthy.json()).watch_providers.region,'US');
+ clock=101;
+ const fallback=await request('/movies/1');
+ assert.equal(fallback.status,200);
+ assert.equal(fallback.headers.get('x-reelbot-catalog-cache'),'STALE');
+ assert.equal(fallback.headers.get('cache-control'),'public, max-age=0, s-maxage=60');
+ assert.deepEqual(await fallback.json(),{id:1,canonical_slug:'verified-film-2000',title:'Verified Film',trailer:{key:'test'},watch_providers:null,availability_status:null,catalog_stale:true});
+ assert.equal((await request('/movies/2')).status,429);
+ assert.equal(calls,1);
+ clock=6*3600000+101;
+ const fresh=await request('/movies/1');
+ assert.equal(fresh.headers.get('x-reelbot-catalog-cache'),'MISS');
+ assert.equal((await fresh.json()).watch_providers.region,'US');
+ assert.equal(calls,2);
+});
+
+test('a movie view never consumes another view’s cached body and an ambiguous stale slug is unavailable',async t=>{
+ let clock=0, calls=0;
+ const app=express();
+ app.use(createCatalogProtection({now:()=>clock,ttl:100,burst:1,detailPerHour:1,aliases:{}}));
+ app.get('/movies/resolve/:slug',(req,res)=>{calls++;res.json({id:1,canonical_slug:'a-canonical-film-2000',source:req.query.view||'detail'});});
+ const server=app.listen(0);t.after(()=>server.close());
+ const base=`http://127.0.0.1:${server.address().port}`;
+ const route=base+'/movies/resolve/alternate-title';
+ const detail=await fetch(route);
+ assert.equal((await detail.json()).source,'detail');
+ const metadata=await fetch(route+'?view=metadata');
+ assert.equal((await metadata.json()).source,'metadata');
+ assert.equal(calls,2);
+ clock=101;
+ const rejected=await fetch(route);
+ assert.equal(rejected.status,429);assert.equal(calls,2);
+});
+
+test('only a verified alias may share stale detail with the numeric movie path',async t=>{
+ let clock=0;
+ const request=await fixture(t,{now:()=>clock,ttl:100,burst:1,detailPerHour:1,aliases:{'/movies/resolve/approved-2000':'/movies/3'}},(req,res)=>res.json({id:3,canonical_slug:'approved-2000'}));
+ assert.equal((await request('/movies/3')).status,200);
+ clock=101;
+ assert.equal((await request('/movies/resolve/approved-2025')).status,429);
+ const verified=await request('/movies/resolve/approved-2000');
+ assert.equal(verified.headers.get('x-reelbot-catalog-cache'),'STALE');
+ assert.equal((await verified.json()).id,3);
 });
