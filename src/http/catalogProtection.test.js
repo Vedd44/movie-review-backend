@@ -263,3 +263,73 @@ test('only a verified alias may share stale detail with the numeric movie path',
  assert.equal(verified.headers.get('x-reelbot-catalog-cache'),'STALE');
  assert.equal((await verified.json()).id,3);
 });
+
+test('cold exact catalog routes still work when novel URLs exhaust shared tokens', async t => {
+  const app=express();
+  const attempts=[];
+  app.use(createCatalogProtection({
+    now:()=>0, burst:10, metadataBurst:10,
+    aliases:{'/movies/resolve/other-2000':'/movies/42'},
+    exactAliases:{'/movies/resolve/rope-1948':'/movies/1580','/people/resolve/thomas-kail':'/person/1485823'},
+  }));
+  app.get('/movies/:id',(req,res)=>{
+    const id=Number(req.params.id);
+    attempts.push([id,req.query.view||'detail']);
+    res.json({id,canonical_slug:id===1580?'rope-1948':id===42?'other-2000':`film-${id}`});
+  });
+  app.get('/person/:id',(req,res)=>{
+    attempts.push([Number(req.params.id),req.query.view||'detail']);
+    res.json({id:Number(req.params.id),canonical_slug:'thomas-kail',movie_credits:[{id:42}]});
+  });
+  app.get('/movies/resolve/:slug',(req,res)=>res.status(404).json({error:'Unknown film'}));
+  const server=app.listen(0);t.after(()=>server.close());const base=`http://127.0.0.1:${server.address().port}`;
+  const request=path=>fetch(base+path);
+  for(let id=1;id<=8;id++) assert.equal((await request('/movies/'+id)).status,200);
+  for(let id=1;id<=9;id++) assert.equal((await request('/movies/'+id+'?view=metadata')).status,200);
+  assert.equal((await request('/movies/19')).status,429);
+  const wrongYear=await request('/movies/resolve/rope-2025');
+  assert.equal(wrongYear.status,429); // No reserve and no rewrite to Rope (1948).
+  assert.equal((await request('/movies/01580')).status,429);
+  assert.equal((await request('/movies/resolve/other-2025')).status,429); // Old redirect rule does not qualify.
+  const meta=await request('/movies/resolve/rope-1948?view=metadata');
+  assert.equal(meta.status,200);assert.equal((await meta.json()).id,1580);
+  const film=await request('/movies/1580');
+  assert.equal(film.status,200);assert.equal((await film.json()).canonical_slug,'rope-1948');
+  const sameFilm=await request('/movies/resolve/rope-1948');
+  assert.equal(sameFilm.headers.get('x-reelbot-catalog-cache'),'HIT');
+  const person=await request('/people/resolve/thomas-kail');
+  assert.equal(person.status,200);assert.equal((await person.json()).id,1485823);
+  assert.equal((await request('/person/1485823?view=metadata')).headers.get('x-reelbot-catalog-cache'),'HIT');
+  assert.equal((await request('/movies/resolve/other-2000')).status,429);
+  assert.equal(attempts.filter(([,view])=>view==='detail').length,10);
+  assert.equal(attempts.filter(([,view])=>view==='metadata').length,10);
+});
+
+test('the reserve refills only its share and cannot bypass the concurrency cap', async t => {
+  let now=0, release;
+  const started=new Promise(resolve=>{
+    release={entered:resolve};
+  });
+  const blocked=new Promise(resolve=>{release.finish=resolve;});
+  const app=express();
+  app.use(createCatalogProtection({
+    now:()=>now,burst:5,detailPerHour:3600,maxPending:2,metadataReserved:1,
+    aliases:{'/movies/resolve/known-2000':'/movies/80','/movies/resolve/also-known-2001':'/movies/81'},
+  }));
+  app.get('/movies/:id',async(req,res)=>{
+    const id=Number(req.params.id);
+    if(id===1) {release.entered();await blocked;}
+    res.json({id,canonical_slug:`film-${id}`});
+  });
+  const server=app.listen(0);t.after(()=>{release.finish();server.close();});const base=`http://127.0.0.1:${server.address().port}`;
+  const send=id=>fetch(base+'/movies/'+id);
+  const pending=send(1);await started;
+  assert.equal((await send(80)).status,429);
+  release.finish();assert.equal((await pending).status,200);
+  for(const id of [2,3,4,80]) assert.equal((await send(id)).status,200);
+  assert.equal((await send(81)).status,429);
+  now=1000;assert.equal((await send(81)).status,429); // Only 0.8 shared + 0.2 reserved.
+  now=1250;assert.equal((await send(5)).status,200); // Shared adds one token.
+  now=5000;for(const id of [6,7,8,81]) assert.equal((await send(id)).status,200);
+  assert.equal((await send(9)).status,429);
+});

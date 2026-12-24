@@ -1,10 +1,16 @@
 const catalogAliases = require('../catalogAliases.json');
+// IDs verified against the public canonical ReelBot records. Keep these
+// exact-only; a same-title request with a different year is not this record.
+const exactRecoveryAliases = {
+  '/movies/resolve/rope-1948': '/movies/1580',
+  '/people/resolve/thomas-kail': '/person/1485823',
+};
 // Bounds novel catalog reads across all callers, including distributed crawlers.
 // Cached pages and simultaneous reads of the same page do not spend this budget.
 // Public metadata has its own capacity for a full ~4,000-page sitemap crawl;
 // interactive detail reads retain the smaller budget and concurrency protection.
 function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 * 3600000,
-  metadataPerHour = 6000, detailPerHour = 1200, burst = 60, metadataBurst = 6000, maxPending = 20, metadataReserved = 4, aliases = catalogAliases, reportLimited = null } = {}) {
+  metadataPerHour = 6000, detailPerHour = 1200, burst = 60, metadataBurst = 6000, maxPending = 20, metadataReserved = 4, aliases = catalogAliases, exactAliases = aliases === catalogAliases ? exactRecoveryAliases : {}, reportLimited = null } = {}) {
   const movieTitleAliases = new Map();
   for (const [path, target] of Object.entries(aliases)) {
     if (!path.startsWith('/movies/resolve/')) continue;
@@ -12,6 +18,8 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     if (!movieTitleAliases.has(titlePath)) movieTitleAliases.set(titlePath, target);
     else if (movieTitleAliases.get(titlePath) !== target) movieTitleAliases.set(titlePath, null);
   }
+  const directAliases = new Map([...Object.entries(aliases), ...Object.entries(exactAliases)]);
+  const knownIds = new Set(directAliases.values());
   const cache = new Map();
   const pending = new Map();
   const buckets = new Map();
@@ -34,22 +42,34 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       // Diagnostics should never change admission behavior.
     }
   }
-  function reserve(kind, shape) {
-    const time = now();
-    const rate = (kind === 'metadata' ? metadataPerHour : detailPerHour) / 3600000;
-    const capacity = kind === 'metadata' ? metadataBurst : burst;
-    const bucket = buckets.get(kind) || { tokens: capacity, updated: time };
+  function refill(key, time, capacity, rate) {
+    const bucket = buckets.get(key) || { tokens: capacity, updated: time };
     bucket.tokens = Math.min(capacity, bucket.tokens + Math.max(0, time - bucket.updated) * rate);
     bucket.updated = time;
-    buckets.set(kind, bucket);
+    buckets.set(key, bucket);
+    return bucket;
+  }
+  function reserve(kind, shape, known, time = now()) {
+    const rate = (kind === 'metadata' ? metadataPerHour : detailPerHour) / 3600000;
+    const capacity = kind === 'metadata' ? metadataBurst : burst;
+    // Reallocate part of the existing budget. Novel URLs cannot use this lane,
+    // and both lanes still share the original concurrency caps.
+    const reservedCapacity = knownIds.size ? Math.floor(capacity * (kind === 'metadata' ? 0.10 : 0.20)) : 0;
+    const reservedRate = rate * reservedCapacity / capacity || 0;
+    const sharedRate = rate - reservedRate;
+    const shared = refill(kind, time, capacity - reservedCapacity, sharedRate);
+    const reserved = known && reservedCapacity ? refill(`${kind}:known`, time, reservedCapacity, reservedRate) : null;
+    const available = reserved?.tokens >= 1 ? reserved : shared;
     const detailPending = [...pending.values()].filter(entry => entry.kind === 'detail').length;
-    const tokensExhausted = bucket.tokens < 1;
+    const tokensExhausted = available.tokens < 1;
     const concurrencyExhausted = pending.size >= maxPending || (kind === 'detail' && detailPending >= maxPending - metadataReserved);
     if (tokensExhausted || concurrencyExhausted) {
       noteAdmissionLimit(kind, tokensExhausted ? (concurrencyExhausted ? 'both' : 'tokens') : 'concurrency', pending.size, detailPending, shape, time);
-      return Math.max(1, Math.ceil((1 - bucket.tokens) / rate / 1000));
+      const sharedWait = (1 - shared.tokens) / sharedRate;
+      const reservedWait = reserved ? (1 - reserved.tokens) / reservedRate : Infinity;
+      return Math.max(1, Math.ceil(Math.min(sharedWait, reservedWait) / 1000));
     }
-    bucket.tokens -= 1;
+    available.tokens -= 1;
     return 0;
   }
   function send(res, value, stale = false, omitMovieOffers = false) {
@@ -71,7 +91,9 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     // slugs directly, including punctuation and alternate English titles that
     // upstream title search does not reliably find. Keep query parameters.
     const requestedPath = req.path;
-    const knownPath = aliases[requestedPath] || movieTitleAliases.get(requestedPath.replace(/-\d{4}$/, ''));
+    const exactPath = directAliases.get(requestedPath);
+    const known = Boolean(exactPath) || knownIds.has(requestedPath);
+    const knownPath = exactPath || movieTitleAliases.get(requestedPath.replace(/-\d{4}$/, ''));
     if (knownPath) req.url = knownPath + req.url.slice(requestedPath.length);
     const kind = req.query.view === 'metadata' ? 'metadata' : 'detail';
     const movieRequest = req.path.startsWith('/movies/');
@@ -87,7 +109,7 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       ? `/movies/${value.body.id}`
       : null;
     const exactCachedFilm = cachedIdPath !== null &&
-      (requestedPath === cachedIdPath || aliases[requestedPath] === cachedIdPath ||
+      (requestedPath === cachedIdPath || exactPath === cachedIdPath ||
         requestedPath === `/movies/resolve/${value.body.canonical_slug}`);
     // Only previously successful, bounded records survive overload. An
     // unconfirmed slug, 404, or overnight-expired detail cannot become content.
@@ -101,7 +123,7 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       // Do not start another lookup when the first upstream attempt failed.
       return res.status(503).set('Cache-Control', 'no-store').set('Retry-After', '60').json({error:'Movie details temporarily unavailable'});
     }
-    const retry = reserve(kind, shape);
+    const retry = reserve(kind, shape, known);
     if (retry && stale) return send(res, stale, true, movieOffers);
     if (retry) return res.status(429).set('Cache-Control', 'no-store').set('Retry-After', String(retry)).json({error:'Please try again shortly', retry_after_seconds:retry});
     let settle;
@@ -122,7 +144,7 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
           cache.set(`${cacheKind}:${idPath}`, result);
           // A title/year slug may refer to more than one film. A numeric
           // detail response must never take over that slug from the resolver.
-          if (kind === 'metadata' || requestedPath === slugPath || aliases[slugPath] === idPath) {
+          if (kind === 'metadata' || requestedPath === slugPath || directAliases.get(slugPath) === idPath) {
             cache.set(`${cacheKind}:${slugPath}`, result);
           }
         }
