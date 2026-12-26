@@ -1,6 +1,8 @@
 const assert=require('node:assert/strict');const express=require('express');const axios=require('axios');
 let server,app;const listen=express.application.listen;express.application.listen=function(){app=this;server=listen.call(this,0);return server;};
 const calls=[];const movie={id:123,title:'Test Movie',release_date:'2000-01-01',overview:'A real overview.',runtime:95,backdrop_path:'/test.jpg',genres:[{id:18,name:'Drama'}],credits:{cast:[{id:456,name:'Test Actor'}],crew:[{id:789,name:'Test Director',job:'Director'}]},release_dates:{results:[]}};
+const psycho1998={...movie,id:11252,title:'Psycho',release_date:'1998-12-04'};
+const psycho1960={...movie,id:539,title:'Psycho',release_date:'1960-06-16'};
 const personFixture=id=>({id,name:`Person ${id}`,biography:"Verified biography.", known_for_department:"Directing"});
 const creditFixture=id=>({id,cast:[],crew:[{...movie,job:"Director"}]});
 axios.get=async(url,options={})=>{
@@ -16,7 +18,14 @@ if(personRoute){
  if(id===9002||id===9004||id===9006)return {data:payload};
  if(id===9003)return {data:{...payload,movie_credits:{id,cast:[],crew:[]}}};
  return {data:{...payload,movie_credits:credits}};
-}if(url.includes('/search/movie'))return {data:{results:[movie]}};if(url.includes('/search/person'))return {data:{results:parsed.searchParams.get('query')?.toLowerCase()==='person 9010'?[personFixture(9010)]:[]}};if(url.includes('/movie/124/watch/providers'))return {data:{id:124,results:{US:{link:'https://www.themoviedb.org/movie/124/watch',flatrate:[{provider_id:8,provider_name:'Netflix'}]}}}};if(url.includes('/movie/124'))return {data:{...movie,id:124}};
+}
+if(parsed.pathname==='/3/movie/11252')return {data:psycho1998};
+if(parsed.pathname==='/3/movie/539')return {data:psycho1960};
+if(parsed.pathname==='/3/search/movie'&&parsed.searchParams.get('query')==='psycho'){
+ const year=parsed.searchParams.get('primary_release_year');
+ return {data:{results:year==='1998'?[psycho1998]:year?[]:[psycho1960,psycho1998]}};
+}
+if(url.includes('/search/movie'))return {data:{results:[movie]}};if(url.includes('/search/person'))return {data:{results:parsed.searchParams.get('query')?.toLowerCase()==='person 9010'?[personFixture(9010)]:[]}};if(url.includes('/movie/124/watch/providers'))return {data:{id:124,results:{US:{link:'https://www.themoviedb.org/movie/124/watch',flatrate:[{provider_id:8,provider_name:'Netflix'}]}}}};if(url.includes('/movie/124'))return {data:{...movie,id:124}};
 if(url.includes('/movie/123/watch/providers'))throw new Error('Unexpected duplicate provider read');
 if(url.includes('/movie/123'))return {data:parsed.searchParams.get('append_to_response')?.includes('watch/providers')?{...movie,'watch/providers':{id:123,results:{US:{link:'https://www.themoviedb.org/movie/123/watch',flatrate:[{provider_id:8,provider_name:'Netflix'}]}}}}:movie};throw new Error('Unexpected upstream request');};
 require('../index');
@@ -39,6 +48,16 @@ assert.equal(calls.length-callsBeforeFallback,2);
 const partialBadges=await fetch(base+'/movies/watch-providers?ids=123,125');
 assert.equal(partialBadges.headers.get('cache-control'),'no-store');
 assert.deepEqual((await partialBadges.json()).results.map(x=>x.id),[123]);
+
+const beforePsycho=calls.length;
+for(const [slug,id,date] of [['psycho-1998',11252,'1998-12-04'],['psycho-1960',539,'1960-06-16']]){
+ const response=await fetch(base+'/movies/resolve/'+slug+'?view=metadata');
+ assert.equal(response.status,200);
+ const data=await response.json();assert.equal(data.id,id);
+ assert.equal(data.canonical_slug,slug);assert.equal(data.release_date,date);
+}
+assert.equal((await fetch(base+'/movies/resolve/psycho-2097?view=metadata')).status,404);
+assert.ok(calls.slice(beforePsycho).some(c=>c.params.primary_release_year==='1998'));
 
 assert.ok(calls.some(c=>c.params?.append_to_response?.includes('reviews')));
 assert.equal(full.headers.get('content-encoding'),'gzip');

@@ -64,6 +64,29 @@ test('year aliases never merge distinct remakes with the same title',async t=>{
  assert.equal((await (await fetch(base+'/movies/resolve/remake-1980?view=metadata')).json()).id,10);
 });
 
+test('an unlisted explicit year reaches the resolver despite a curated original',async t=>{
+ const app=express();const resolved=[];
+ app.use(createCatalogProtection());
+ app.get('/movies/:id',(req,res)=>res.json({id:Number(req.params.id),canonical_slug:'psycho-1960'}));
+ app.get('/movies/resolve/:slug',(req,res)=>{
+  resolved.push([req.params.slug,req.query.view || 'detail']);
+  if(req.params.slug==='psycho-1998')return res.json({id:11252,canonical_slug:'psycho-1998'});
+  if(req.params.slug==='psycho-2098')return res.status(503).json({error:'Fixture unavailable'});
+  return res.status(404).json({error:'Movie not found'});
+ });
+ const server=app.listen(0);t.after(()=>server.close());
+ const url=path=>fetch('http://127.0.0.1:'+server.address().port+'/movies/resolve/'+path);
+ for(const suffix of ['?view=metadata','']){
+  assert.equal((await (await url('psycho-1960'+suffix)).json()).id,539);
+  assert.equal((await (await url('psycho-1998'+suffix)).json()).id,11252);
+ }
+ assert.deepEqual(resolved,[['psycho-1998','metadata'],['psycho-1998','detail']]);
+ assert.equal((await url('psycho-2097?view=metadata')).status,404);
+ const unavailable=await url('psycho-2098?view=metadata');
+ assert.equal(unavailable.status,503);assert.equal(unavailable.headers.get('cache-control'),'no-store');
+ assert.equal((await (await url('psycho?view=metadata')).json()).id,539);
+});
+
 test('retry hint preserves a long admission delay without relaxing the limit', async t => {
  const request=await fixture(t,{now:()=>0,burst:1,detailPerHour:60},(req,res)=>res.json({id:Number(req.params.id)}));
  assert.equal((await request('/movies/1')).status,200);

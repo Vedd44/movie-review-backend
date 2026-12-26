@@ -4,6 +4,9 @@ const catalogAliases = require('../catalogAliases.json');
 const exactRecoveryAliases = {
   '/movies/resolve/rope-1948': '/movies/1580',
   '/movies/resolve/obsession-2026': '/movies/1339713',
+  // Preserve this existing, tested legacy permalink. Other explicit years
+  // must reach the year-aware resolver unless independently verified.
+  '/movies/resolve/dial-code-santa-claus-2025': '/movies/46959',
   '/people/resolve/thomas-kail': '/person/1485823',
   // The verified Obsession director credit links to this exact numeric route.
   '/person/2381985': '/person/2381985',
@@ -135,7 +138,8 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const requestedPath = req.path;
     const exactPath = directAliases.get(requestedPath);
     const known = Boolean(exactPath) || knownIds.has(requestedPath);
-    const knownPath = exactPath || movieTitleAliases.get(requestedPath.replace(/-\d{4}$/, ''));
+    // Uniqueness in the editorial subset does not rule out an unlisted remake.
+    const knownPath = exactPath || (!/-\d{4}$/.test(requestedPath) && movieTitleAliases.get(requestedPath));
     if (knownPath) req.url = knownPath + req.url.slice(requestedPath.length);
     const kind = req.query.view === 'metadata' ? 'metadata' : 'detail';
     const movieRequest = req.path.startsWith('/movies/');
