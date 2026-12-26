@@ -333,3 +333,60 @@ test('the reserve refills only its share and cannot bypass the concurrency cap',
   now=5000;for(const id of [6,7,8,81]) assert.equal((await send(id)).status,200);
   assert.equal((await send(9)).status,429);
 });
+
+test('fresh independently verified movie routes use a carved-out detail lane without increasing the budget', async t => {
+  const app = express();
+  const aliases = Object.fromEntries(Array.from({length:10},(_,i)=>[`/movies/resolve/approved-${i}-2026`,`/movies/${80+i}`]));
+  app.use(createCatalogProtection({ now:()=>0, aliases }));
+  const attempts = [];
+  app.get('/movies/:id',(req,res)=>{
+    const id=Number(req.params.id);
+    attempts.push([req.path, req.query.view]);
+    res.json({id,canonical_slug:`film-${id}-2026`,...(req.query.view ? {} : {trailer:{key:'fixture'}})});
+  });
+  app.get('/movies/resolve/:slug',(req,res)=>{
+    const s=req.params.slug;
+    attempts.push([req.path, req.query.view]);
+    const id=Number(s.match(/^film-(\d+)-2026$/)?.[1]);
+    if(!id || id===65 && !req.query.view) return res.status(404).json({error:'Movie not found'});
+    res.json({id,canonical_slug:s,...(req.query.view ? {} : {trailer:{key:'fixture'}})});
+  });
+  const server=app.listen(0); t.after(()=>server.close());
+  const get=path=>fetch(`http://127.0.0.1:${server.address().port}${path}`);
+  assert.equal((await get('/movies/resolve/film-65-2026?view=metadata')).status,200);
+  assert.equal((await get('/movies/resolve/film-65-2026')).status,404);
+  for(const id of [61,62,63,66]) assert.equal((await get(`/movies/resolve/film-${id}-2026?view=metadata`)).status,200);
+  for(const id of [64,67]) assert.equal((await get(`/movies/${id}?view=metadata`)).status,200);
+  assert.equal((await get('/movies/66')).status,200);
+  for(let id=100;id<146;id++) assert.equal((await get(`/movies/${id}`)).status,200);
+  for(const path of ['/movies/68','/movies/resolve/film-61-2025','/movies/resolve/film-67-2026']) {
+    assert.equal((await get(path)).status,429);
+  }
+  assert.equal((await get('/movies/resolve/film-65-2026')).status,404);
+  const reused=await get('/movies/resolve/film-66-2026');
+  assert.equal(reused.headers.get('x-reelbot-catalog-cache'),'HIT');
+  assert.equal((await reused.json()).trailer.key,'fixture');
+  const slug=await get('/movies/resolve/film-61-2026');
+  assert.equal(slug.status,200); assert.equal((await slug.json()).id,61);
+  const numeric=await get('/movies/62');
+  assert.equal(numeric.status,200); assert.equal((await numeric.json()).id,62);
+  assert.equal((await get('/movies/64')).status,200);
+  assert.equal((await get('/movies/63')).status,429);
+  for(let id=80;id<89;id++) assert.equal((await get(`/movies/${id}`)).status,200);
+  assert.equal((await get('/movies/89')).status,429);
+  assert.equal(attempts.filter(([,view])=>!view).length,60);
+});
+
+test('expired metadata proof cannot qualify a movie detail request for the verified lane', async t=>{
+  let clock=0;
+  const send=await fixture(t,{ now:()=>clock, ttl:50, burst:20, detailPerHour:1,
+    aliases:{'/movies/resolve/known-2026':'/movies/80'} },(req,res)=>{
+    const id=Number(req.params.id);
+    res.json({id,canonical_slug:`film-${id}-2026`});
+  });
+  assert.equal((await send('/movies/61?view=metadata')).status,200);
+  for(let id=100;id<116;id++) assert.equal((await send(`/movies/${id}`)).status,200);
+  clock=51;
+  assert.equal((await send('/movies/61')).status,429);
+  assert.equal((await send('/movies/80')).status,200);
+});

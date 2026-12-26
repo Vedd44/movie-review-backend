@@ -3,7 +3,10 @@ const catalogAliases = require('../catalogAliases.json');
 // exact-only; a same-title request with a different year is not this record.
 const exactRecoveryAliases = {
   '/movies/resolve/rope-1948': '/movies/1580',
+  '/movies/resolve/obsession-2026': '/movies/1339713',
   '/people/resolve/thomas-kail': '/person/1485823',
+  // The verified Obsession director credit links to this exact numeric route.
+  '/person/2381985': '/person/2381985',
 };
 // Bounds novel catalog reads across all callers, including distributed crawlers.
 // Cached pages and simultaneous reads of the same page do not spend this budget.
@@ -49,24 +52,31 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     buckets.set(key, bucket);
     return bucket;
   }
-  function reserve(kind, shape, known, time = now()) {
+  function reserve(kind, shape, known, verified, time = now()) {
     const rate = (kind === 'metadata' ? metadataPerHour : detailPerHour) / 3600000;
     const capacity = kind === 'metadata' ? metadataBurst : burst;
     // Reallocate part of the existing budget. Novel URLs cannot use this lane,
     // and both lanes still share the original concurrency caps.
     const reservedCapacity = knownIds.size ? Math.floor(capacity * (kind === 'metadata' ? 0.10 : 0.20)) : 0;
-    const reservedRate = rate * reservedCapacity / capacity || 0;
-    const sharedRate = rate - reservedRate;
+    // Keep most of the existing detail reserve for editorial IDs. A small
+    // carved-out lane can assist freshly verified, non-editorial movie URLs
+    // without letting their volume exhaust the editorial lane.
+    const verificationCapacity = kind === 'detail' ? Math.floor(reservedCapacity / 4) : 0;
+    const laneCapacity = known ? reservedCapacity - verificationCapacity : verified ? verificationCapacity : 0;
+    const laneRate = laneCapacity ? rate * laneCapacity / capacity : 0;
+    const sharedRate = rate - (rate * reservedCapacity / capacity || 0);
     const shared = refill(kind, time, capacity - reservedCapacity, sharedRate);
-    const reserved = known && reservedCapacity ? refill(`${kind}:known`, time, reservedCapacity, reservedRate) : null;
-    const available = reserved?.tokens >= 1 ? reserved : shared;
+    const reserved = laneCapacity ? refill(`${kind}:${known ? 'known' : 'verified'}`, time, laneCapacity, laneRate) : null;
+    const available = kind === 'metadata'
+      ? (reserved?.tokens >= 1 ? reserved : shared)
+      : (shared.tokens >= 1 ? shared : reserved ?? shared);
     const detailPending = [...pending.values()].filter(entry => entry.kind === 'detail').length;
     const tokensExhausted = available.tokens < 1;
     const concurrencyExhausted = pending.size >= maxPending || (kind === 'detail' && detailPending >= maxPending - metadataReserved);
     if (tokensExhausted || concurrencyExhausted) {
       noteAdmissionLimit(kind, tokensExhausted ? (concurrencyExhausted ? 'both' : 'tokens') : 'concurrency', pending.size, detailPending, shape, time);
       const sharedWait = (1 - shared.tokens) / sharedRate;
-      const reservedWait = reserved ? (1 - reserved.tokens) / reservedRate : Infinity;
+      const reservedWait = reserved ? (1 - reserved.tokens) / laneRate : Infinity;
       return Math.max(1, Math.ceil(Math.min(sharedWait, reservedWait) / 1000));
     }
     available.tokens -= 1;
@@ -105,6 +115,16 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const value = cache.get(key);
     if (value && value.expires > now()) return send(res, value);
     const movieOffers = movieRequest && kind === 'detail';
+    const metadata = !known && movieOffers ? cache.get(`metadata:${requestedPath}`) : null;
+    // The same successful, still-fresh catalog record must explicitly have
+    // validated this route. Numeric metadata does not authorize a guessed slug.
+    const verified = metadata?.status === 200 && metadata.expires > now()
+      && metadata.verifiedDetailPaths?.includes(requestedPath);
+    if (!value && verified && requestedPath === `/movies/resolve/${metadata.body.canonical_slug}`) {
+      const rich = cache.get(`detail:/movies/${metadata.body.id}`);
+      if (rich?.status === 200 && rich.expires > now() && rich.body.id === metadata.body.id
+        && rich.body.canonical_slug === metadata.body.canonical_slug) return send(res, rich);
+    }
     const cachedIdPath = Number.isSafeInteger(value?.body?.id) && value.body.id > 0
       ? `/movies/${value.body.id}`
       : null;
@@ -123,7 +143,7 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       // Do not start another lookup when the first upstream attempt failed.
       return res.status(503).set('Cache-Control', 'no-store').set('Retry-After', '60').json({error:'Movie details temporarily unavailable'});
     }
-    const retry = reserve(kind, shape, known);
+    const retry = reserve(kind, shape, known, verified);
     if (retry && stale) return send(res, stale, true, movieOffers);
     if (retry) return res.status(429).set('Cache-Control', 'no-store').set('Retry-After', String(retry)).json({error:'Please try again shortly', retry_after_seconds:retry});
     let settle;
@@ -141,6 +161,9 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
             body.id > 0 && /^[a-z0-9][a-z0-9-]*$/.test(body?.canonical_slug || '')) {
           const idPath = movieRequest ? `/movies/${body.id}` : `/person/${body.id}`;
           const slugPath = movieRequest ? `/movies/resolve/${body.canonical_slug}` : `/people/resolve/${body.canonical_slug}`;
+          if (movieRequest && kind === 'metadata' && (requestedPath === idPath || (requestedPath === slugPath && !knownPath))) {
+            result.verifiedDetailPaths = requestedPath === slugPath ? [idPath, slugPath] : [idPath];
+          }
           cache.set(`${cacheKind}:${idPath}`, result);
           // A title/year slug may refer to more than one film. A numeric
           // detail response must never take over that slug from the resolver.
