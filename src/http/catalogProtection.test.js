@@ -538,3 +538,24 @@ test("completed outcome logs distinguish successes, cache reuse and denials with
  await request('/movies/1?unused=not-logged');
  assert.deepEqual(reports,[{elapsedMs:60000,counts:{'detail:movie_id':{success:3,limited:1,missing:0,unavailable:0,other:0,freshCache:2,staleCache:0,verifiedNavigation:0}}}]);
 });
+
+test("mixed catalog churn does not evict a repeatedly read actor or extend its TTL", async t=>{
+ let now=0, reads=0;
+ const app=express();
+ app.use(createCatalogProtection({now:()=>now,metadataBurst:4,metadataPerHour:1,ttl:60,maxEntries:3,aliases:{}}));
+ app.get('/person/:id',(req,res)=>{reads++;res.json({id:Number(req.params.id),canonical_slug:'fixture-actor',movie_credits:[]});});
+ app.get('/movies/:id',(req,res)=>{reads++;res.json({id:Number(req.params.id),canonical_slug:'edition-2020'});});
+ const server=app.listen(0);t.after(()=>server.close());
+ const get=path=>fetch('http://127.0.0.1:'+server.address().port+path+'?view=metadata');
+ assert.equal((await get('/person/50')).headers.get('x-reelbot-catalog-cache'),'MISS');
+ for(let id=10;id<13;id++){
+  assert.equal((await get('/movies/'+id)).status,200);
+  assert.equal((await get('/person/50')).headers.get('x-reelbot-catalog-cache'),'HIT');
+ }
+ assert.equal(reads,4,'read promotion costs no additional origin fetch');
+ now=61;
+ assert.equal((await get('/person/50')).headers.get('x-reelbot-catalog-cache'),'STALE');
+ now=61+6*3600*1000;
+ const afterGrace=await get('/person/50');
+ assert.notEqual(afterGrace.headers.get('x-reelbot-catalog-cache'),'HIT','read promotion must not extend freshness');
+});

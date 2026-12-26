@@ -7206,8 +7206,13 @@ app.get("/search/suggest", async (req, res) => {
       const name = normalizeSearchText(entry.title || entry.name);
       return (name === normalized ? 1000 : name.startsWith(normalized) ? 500 : name.includes(normalized) ? 250 : 0) + Math.log1p(entry.popularity || 0) * 10;
     };
+    const results = entries.sort((a, b) => relevance(b) - relevance(a)).slice(0, 7);
+    for (const result of results) {
+      if (result.media_type === "person") catalogProtection.observePerson(result);
+      else catalogProtection.observeMovie(result, getMovieSlug(result));
+    }
     res.set("Cache-Control", "public, s-maxage=300, stale-while-revalidate=60");
-    return res.json({ results: entries.sort((a, b) => relevance(b) - relevance(a)).slice(0, 7) });
+    return res.json({ results });
   } catch (error) {
     return res.status(503).json({ error: "Search is temporarily unavailable." });
   }

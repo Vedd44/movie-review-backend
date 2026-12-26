@@ -189,6 +189,12 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const key = `${cacheKind}:${req.path}`;
     const value = cache.get(key);
     if (value && value.expires > now()) {
+      // Keep frequently read public records ahead of one-off discoveries.
+      // Reorder only; the same entry keeps its absolute expiry and grace.
+      if (value.status === 200) {
+        cache.delete(key);
+        cache.set(key, value);
+      }
       if (movieRequest) rememberPersonCredits(value, requestedPath, exactPath);
       return send(res, value);
     }

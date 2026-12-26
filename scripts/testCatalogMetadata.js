@@ -28,6 +28,17 @@ if(parsed.pathname==='/3/search/movie'&&parsed.searchParams.get('query')==='psyc
 if(url.includes('/search/movie'))return {data:{results:[movie]}};if(url.includes('/search/person'))return {data:{results:parsed.searchParams.get('query')?.toLowerCase()==='person 9010'?[personFixture(9010)]:[]}};if(url.includes('/movie/124/watch/providers'))return {data:{id:124,results:{US:{link:'https://www.themoviedb.org/movie/124/watch',flatrate:[{provider_id:8,provider_name:'Netflix'}]}}}};if(url.includes('/movie/124'))return {data:{...movie,id:124}};
 if(url.includes('/movie/123/watch/providers'))throw new Error('Unexpected duplicate provider read');
 if(url.includes('/movie/123'))return {data:parsed.searchParams.get('append_to_response')?.includes('watch/providers')?{...movie,'watch/providers':{id:123,results:{US:{link:'https://www.themoviedb.org/movie/123/watch',flatrate:[{provider_id:8,provider_name:'Netflix'}]}}}}:movie};throw new Error('Unexpected upstream request');};
+const catalogModule=require('../src/http/catalogProtection');
+const createCatalogProtection=catalogModule.createCatalogProtection;
+const suggestionProof=[];
+catalogModule.createCatalogProtection=(options)=>{
+ const middleware=createCatalogProtection(options);
+ for(const key of ['observePerson','observeMovie']){
+  const observe=middleware[key];
+  middleware[key]=(...args)=>{suggestionProof.push({type:key,id:args[0].id});return observe(...args);};
+ }
+ return middleware;
+};
 require('../index');
 app.get('/_test-stream',(req,res)=>{res.set('Content-Type','text/event-stream');res.write('data: progress\n\n');setTimeout(()=>res.end('data: done\n\n'),100);});
 (async()=>{try{const base=`http://127.0.0.1:${server.address().port}`;
@@ -90,6 +101,12 @@ assert.equal(slugPerson.status,200);
 assert.equal((await slugPerson.json()).canonical_slug,'person-9010');
 assert.equal(calls.length-beforeSlug,2,'matching slug search should not look up the same name twice');
 
+
+const suggestions=await fetch(base+'/search/suggest?query=Person+9010');
+assert.equal(suggestions.status,200);
+const suggested=(await suggestions.json()).results;
+assert.ok(suggested.some(result=>result.id===9010&&result.media_type==='person'));
+assert.deepEqual(suggestionProof,[{type:'observePerson',id:9010},{type:'observeMovie',id:123}]);
 
 const stream=await fetch(base+'/_test-stream',{headers:{'Accept-Encoding':'gzip'}});assert.equal(stream.headers.get('content-encoding'),null);const reader=stream.body.getReader();const first=await reader.read();assert.match(Buffer.from(first.value).toString(),/progress/);assert.doesNotMatch(Buffer.from(first.value).toString(),/done/);await reader.cancel();
 console.log('Catalog integration passed: slim API, full detail, gzip, cache, immediate SSE.');}finally{server.close();}})().catch(error=>{console.error(error);process.exitCode=1;});
