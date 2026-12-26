@@ -405,7 +405,11 @@ console.log(`Streaming Availability API key present: ${STREAMING_AVAILABILITY_AP
 app.use(cors());
 // Compression skips streaming responses so recommendation progress remains immediate.
 app.use(compression({ filter: (req, res) => !String(res.getHeader("Content-Type") || "").includes("text/event-stream") && compression.filter(req, res) }));
-app.use(createCatalogProtection({ reportLimited: report => console.warn("catalog_admission_limited", JSON.stringify(report)) }));
+const catalogProtection = createCatalogProtection({
+  reportLimited: report => console.warn("catalog_admission_limited", JSON.stringify(report)),
+  reportOutcomes: report => console.info("catalog_request_outcomes", JSON.stringify(report)),
+});
+app.use(catalogProtection);
 app.use(express.json());
 
 const fetchSupabaseUser = async (accessToken = "") => {
@@ -7131,7 +7135,10 @@ app.get("/movies", async (req, res) => {
       runtime,
     }, fill);
 
-    (payload.results || []).slice(0, 48).forEach((movie) => rememberMovieForSitemap(movie));
+    (payload.results || []).slice(0, 48).forEach((movie) => {
+      rememberMovieForSitemap(movie);
+      catalogProtection.observeMovie(movie, getMovieSlug(movie));
+    });
     res.set("Cache-Control", buildFeedCacheControlHeader(normalizedType));
     res.json(payload);
   } catch (error) {
@@ -7223,7 +7230,10 @@ app.get("/search", async (req, res) => {
     const rankedResults = rankSearchResults(payload.results || [], query);
     const topMatch = rankedResults[0] || null;
     const relatedResults = topMatch ? rankedResults.slice(1) : rankedResults;
-    rankedResults.slice(0, 24).forEach((movie) => rememberMovieForSitemap(movie));
+    rankedResults.slice(0, 24).forEach((movie) => {
+      rememberMovieForSitemap(movie);
+      catalogProtection.observeMovie(movie, getMovieSlug(movie));
+    });
     res.set("Cache-Control", "public, s-maxage=300, stale-while-revalidate=60");
     res.json({
       ...payload,

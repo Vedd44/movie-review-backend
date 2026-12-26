@@ -64,6 +64,29 @@ test('year aliases never merge distinct remakes with the same title',async t=>{
  assert.equal((await (await fetch(base+'/movies/resolve/remake-1980?view=metadata')).json()).id,10);
 });
 
+test('an unlisted explicit year reaches the resolver despite a curated original',async t=>{
+ const app=express();const resolved=[];
+ app.use(createCatalogProtection());
+ app.get('/movies/:id',(req,res)=>res.json({id:Number(req.params.id),canonical_slug:'psycho-1960'}));
+ app.get('/movies/resolve/:slug',(req,res)=>{
+  resolved.push([req.params.slug,req.query.view || 'detail']);
+  if(req.params.slug==='psycho-1998')return res.json({id:11252,canonical_slug:'psycho-1998'});
+  if(req.params.slug==='psycho-2098')return res.status(503).json({error:'Fixture unavailable'});
+  return res.status(404).json({error:'Movie not found'});
+ });
+ const server=app.listen(0);t.after(()=>server.close());
+ const url=path=>fetch('http://127.0.0.1:'+server.address().port+'/movies/resolve/'+path);
+ for(const suffix of ['?view=metadata','']){
+  assert.equal((await (await url('psycho-1960'+suffix)).json()).id,539);
+  assert.equal((await (await url('psycho-1998'+suffix)).json()).id,11252);
+ }
+ assert.deepEqual(resolved,[['psycho-1998','metadata'],['psycho-1998','detail']]);
+ assert.equal((await url('psycho-2097?view=metadata')).status,404);
+ const unavailable=await url('psycho-2098?view=metadata');
+ assert.equal(unavailable.status,503);assert.equal(unavailable.headers.get('cache-control'),'no-store');
+ assert.equal((await (await url('psycho?view=metadata')).json()).id,539);
+});
+
 test('retry hint preserves a long admission delay without relaxing the limit', async t => {
  const request=await fixture(t,{now:()=>0,burst:1,detailPerHour:60},(req,res)=>res.json({id:Number(req.params.id)}));
  assert.equal((await request('/movies/1')).status,200);
@@ -425,7 +448,9 @@ test("credited person metadata rescue cannot expand budget or use unrouted names
  const failed=await get("/person/700?view=metadata");assert.equal(failed.status,503);assert.equal(failed.headers.get("cache-control"),"no-store");
  assert.equal((await get("/person/701?view=metadata")).status,429);
  now=51; assert.equal((await get("/person/700?view=metadata")).status,429);
- for(let i=91;i<=99;i++)assert.equal((await get("/movies/"+i+"?view=metadata")).status,200);
+ // Of the 10 reserved tokens: 8 editorial, 1 verified person, 1 verified movie.
+ for(let i=91;i<=98;i++)assert.equal((await get("/movies/"+i+"?view=metadata")).status,200);
+ assert.equal((await get("/movies/99?view=metadata")).status,429);
  assert.equal((await get("/movies/100?view=metadata")).status,429);
 });
 test("exact first upstream failure preserves stale rich core without providers; 404 overrides, unsourced slugs do not survive",async t=>{
@@ -465,4 +490,51 @@ test("alias seeds cannot overwrite active missing or other identities", async t 
  assert.equal((await url("/people/resolve/missing-person")).status,404);
  assert.equal((await (await url("/movies/601?view=metadata")).json()).id,601);
  assert.equal((await (await url("/movies/resolve/same-film-2026?view=metadata")).json()).id,600);
+});
+
+
+test("existing public discovery can protect a verified movie and person without merging aliases or raising total budget", async t => {
+ const app=express();let now=0;
+ const middleware=createCatalogProtection({
+  now:()=>now,burst:10,metadataBurst:100,metadataPerHour:1,detailPerHour:1,
+  aliases:{'/movies/resolve/known-2000':'/movies/800'},
+ });
+ app.use(middleware);
+ app.get('/movies/:id',(req,res)=>res.json({id:Number(req.params.id),canonical_slug:'fixture-2000'}));
+ app.get('/movies/resolve/:slug',(req,res)=>{
+  if(req.params.slug==='seen-film-1998')return res.json({id:652,canonical_slug:'seen-film-1998'});
+  return res.status(404).json({error:'not found'});
+ });
+ app.get('/person/:id',(req,res)=>res.json({id:Number(req.params.id),canonical_slug:'fixture-person'}));
+ const server=app.listen(0);t.after(()=>server.close());const base='http://127.0.0.1:'+server.address().port;
+ const get=path=>fetch(base+path);
+ for(let id=1;id<=90;id++)assert.equal((await get('/movies/'+id+'?view=metadata')).status,200);
+ assert.equal((await get('/movies/651?view=metadata')).status,429);
+ assert.equal((await get('/movies/resolve/seen-film-1998?view=metadata')).status,429);
+ assert.equal((await get('/person/650?view=metadata')).status,429);
+ middleware.observeMovie({id:652},'seen-film-1998');
+ middleware.observePerson({id:650});
+ assert.equal((await get('/movies/resolve/seen-film-1960?view=metadata')).status,429);
+ const movie=await get('/movies/resolve/seen-film-1998?view=metadata');
+ assert.equal(movie.status,200);assert.equal((await movie.json()).id,652);
+ const person=await get('/person/650?view=metadata');
+ assert.equal(person.status,200);assert.equal((await person.json()).id,650);
+ middleware.observeMovie({id:653},'another-film-1998');middleware.observePerson({id:654});
+ assert.equal((await get('/movies/653?view=metadata')).status,429,'uncapped evidence cannot exceed the reserved movie allocation');
+ assert.equal((await get('/person/654?view=metadata')).status,429,'actor reserve remains bounded');
+ assert.equal((await get('/movies/800?view=metadata')).status,200,'editorial reserve is intact');
+ now=15*60*1000+1;
+ assert.equal((await get('/movies/653?view=metadata')).status,429,'discovery proof is short-lived');
+});
+
+test("completed outcome logs distinguish successes, cache reuse and denials without recording request data", async t=>{
+ let time=0;const reports=[];
+ const request=await fixture(t,{now:()=>time,burst:1,detailPerHour:1,reportOutcomes:entry=>reports.push(entry)},(req,res)=>res.json({id:Number(req.params.id)}));
+ await request('/movies/1');
+ await request('/movies/1');
+ assert.equal((await request('/movies/2')).status,429);
+ assert.deepEqual(reports,[]);
+ time=60000;
+ await request('/movies/1?unused=not-logged');
+ assert.deepEqual(reports,[{elapsedMs:60000,counts:{'detail:movie_id':{success:3,limited:1,missing:0,unavailable:0,other:0,freshCache:2,staleCache:0,verifiedNavigation:0}}}]);
 });
