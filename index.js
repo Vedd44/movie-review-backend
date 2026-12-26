@@ -6501,10 +6501,16 @@ app.get("/movies/watch-providers", async (req, res) => {
   try {
     const responses = await Promise.allSettled(
       ids.map(async (movieId) => {
-        const [watchProviderPayload, moviePayload] = await Promise.all([
-          fetchTmdbCached(`/movie/${movieId}/watch/providers`, {}, CACHE_TTLS.movie_details),
-          fetchTmdbCached(`/movie/${movieId}`, { append_to_response: "release_dates,keywords,watch/providers" }, CACHE_TTLS.movie_details),
-        ]);
+        const moviePath = `/movie/${movieId}`;
+        const moviePayload = await fetchTmdbCached(moviePath,
+          { append_to_response: "release_dates,keywords,watch/providers" }, CACHE_TTLS.movie_details);
+        if (Number(moviePayload?.id) !== movieId) throw new Error("Movie identity did not match");
+        const embedded = moviePayload["watch/providers"];
+        // The same provider payload is normally included in the detail read.
+        // A missing/malformed subresponse still uses the original direct read.
+        const watchProviderPayload = embedded?.results && typeof embedded.results === "object"
+          && !Array.isArray(embedded.results) && (embedded.id == null || Number(embedded.id) === movieId)
+          ? embedded : await fetchTmdbCached(`${moviePath}/watch/providers`, {}, CACHE_TTLS.movie_details);
         const availability = normalizeWatchProviders(watchProviderPayload);
         return {
           id: movieId,
@@ -6516,7 +6522,8 @@ app.get("/movies/watch-providers", async (req, res) => {
       })
     );
 
-    res.set("Cache-Control", "public, s-maxage=21600, stale-while-revalidate=3600");
+    res.set("Cache-Control", responses.some(response => response.status !== "fulfilled")
+      ? "no-store" : "public, s-maxage=21600, stale-while-revalidate=3600");
     res.json({
       results: responses
         .filter((response) => response.status === "fulfilled")
@@ -6576,29 +6583,69 @@ const fetchMovieDetailPayload = async (movieId, { includeStreamingAvailability =
   return normalizedMovie;
 };
 
-const resolveCanonicalPersonSlug = async (person = {}) => {
+const resolveCanonicalPersonSlug = async (person = {}, priorSearch = null, onVerifiedSlug = null) => {
   if (!person?.id || !person?.name) return getPersonSlug(person);
   try {
-    const searchPayload = await fetchTmdbCached("/search/person", {
+    const exactName = (value) => String(value || "").trim().normalize("NFC").toLocaleLowerCase("en-US");
+    const reusable = priorSearch && exactName(priorSearch.query) === exactName(person.name)
+      && Array.isArray(priorSearch.payload?.results)
+      && priorSearch.payload.results.some(candidate => candidate.id === person.id);
+    const searchPayload = reusable ? priorSearch.payload : await fetchTmdbCached("/search/person", {
       query: person.name,
       include_adult: "false",
     }, CACHE_TTLS.movie_details);
     const exactMatches = (searchPayload.results || []).filter((candidate) => getPersonSlug(candidate) === getPersonSlug(person));
     const rankedMatches = rankPersonSlugMatches(exactMatches, getPersonSlug(person));
-    const needsDisambiguation = exactMatches.length > 1 && rankedMatches[0]?.id !== person.id;
-    return getPersonSlug(person, { disambiguate: needsDisambiguation });
+    const verifiedPlainSlug = rankedMatches[0]?.id === person.id;
+    const needsDisambiguation = onVerifiedSlug
+      ? !verifiedPlainSlug : exactMatches.length > 1 && !verifiedPlainSlug;
+    const slug = getPersonSlug(person, { disambiguate: needsDisambiguation });
+    onVerifiedSlug?.(slug);
+    return slug;
   } catch (error) {
-    return getPersonSlug(person, { disambiguate: true });
+    const slug = getPersonSlug(person, { disambiguate: true });
+    onVerifiedSlug?.(slug);
+    return slug;
   }
 };
 
-const fetchPersonDetailPayload = async (personId) => {
-  const [person, credits] = await Promise.all([
-    fetchTmdbCached(`/person/${personId}`, {}, CACHE_TTLS.movie_details),
-    fetchTmdbCached(`/person/${personId}/movie_credits`, {}, CACHE_TTLS.movie_details),
-  ]);
+const fetchPersonDetailPayload = async (personId, { compactTransport = false, priorSearch = null, responseLocals = null } = {}) => {
+  const personPath = `/person/${personId}`;
+  const loadCredits = () => fetchTmdbCached(`${personPath}/movie_credits`, {}, CACHE_TTLS.movie_details);
+  let person, credits;
+  if (compactTransport) {
+    // Public profiles normally need two requests total, including canonical
+    // name disambiguation. Keep the existing Ask transport unchanged.
+    person = await fetchTmdbCached(personPath, { append_to_response: "movie_credits" }, CACHE_TTLS.movie_details);
+    if (Number(person?.id) !== Number(personId) || typeof person.name !== "string" || !person.name.trim()) {
+      throw new Error("Person identity did not match");
+    }
+    const embedded = person.movie_credits;
+    if (embedded && (embedded.id == null || Number(embedded.id) === Number(personId))
+      && Array.isArray(embedded.cast) && Array.isArray(embedded.crew)) {
+      credits = embedded;
+    } else {
+      try {
+        credits = await loadCredits();
+      } catch (error) {
+        // A failed subordinate credits lookup cannot establish that the
+        // already-verified profile is missing or poison the 404 cache.
+        throw new Error("Person credits temporarily unavailable", { cause: error });
+      }
+    }
+    if ((credits?.id != null && Number(credits.id) !== Number(personId))
+      || !Array.isArray(credits?.cast) || !Array.isArray(credits?.crew)) {
+      throw new Error("Person credits temporarily unavailable");
+    }
+  } else {
+    [person, credits] = await Promise.all([
+      fetchTmdbCached(personPath, {}, CACHE_TTLS.movie_details),
+      loadCredits(),
+    ]);
+  }
 
-  const canonicalSlug = await resolveCanonicalPersonSlug(person);
+  const canonicalSlug = await resolveCanonicalPersonSlug(person, priorSearch, responseLocals
+    ? (slug) => { responseLocals.verifiedPersonCanonicalSlug = slug; } : null);
   rememberPersonForSitemap({ ...person, canonical_slug: canonicalSlug });
   return {
     id: person.id,
@@ -6685,7 +6732,7 @@ app.get("/people/resolve/:slug", async (req, res) => {
     const requestedName = slugify(req.params.slug.replace(/--[a-z0-9]{5}$/i, ""));
     if (!match?.id || slugify(match.name) !== requestedName || (requestedToken && getPersonCollisionToken(match.id) !== requestedToken.toLowerCase())) return res.status(404).json({ error: "Person not found" });
     res.set("Cache-Control", "public, s-maxage=21600, stale-while-revalidate=3600");
-    return res.json(await fetchPersonDetailPayload(match.id));
+    return res.json(await fetchPersonDetailPayload(match.id, { compactTransport: true, priorSearch: { query: personQuery, payload: searchPayload } }));
   } catch (error) {
     console.error("❌ Error resolving person slug:", error.response?.data || error.message);
     return res.status(500).json({ error: "Failed to resolve person" });
@@ -6698,7 +6745,7 @@ app.get("/person/:id", async (req, res) => {
 
   try {
     res.set("Cache-Control", "public, s-maxage=21600, stale-while-revalidate=3600");
-    res.json(await fetchPersonDetailPayload(personId));
+    res.json(await fetchPersonDetailPayload(personId, { compactTransport: true, responseLocals: res.locals }));
   } catch (error) {
     console.error("❌ Error fetching person details:", error.response?.data || error.message);
     const status = error.response?.status === 404 ? 404 : 503;

@@ -24,6 +24,34 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
   const directAliases = new Map([...Object.entries(aliases), ...Object.entries(exactAliases)]);
   const knownIds = new Set(directAliases.values());
   const cache = new Map();
+  const personCreditProof = new Map();
+  const maxPersonCreditProof = 2048;
+  const isExact = (path, exactPath, movie, body) => {
+    if (!Number.isSafeInteger(body?.id) || body.id < 1) return false;
+    const idPath = movie ? `/movies/${body.id}` : `/person/${body.id}`;
+    const slugPath = movie ? `/movies/resolve/${body.canonical_slug}` : `/people/resolve/${body.canonical_slug}`;
+    return path === idPath || exactPath === idPath ||
+      (/^[a-z0-9][a-z0-9-]*$/.test(body.canonical_slug || '') && path === slugPath);
+  };
+  function rememberPersonCredits(value, requestedPath, exactPath) {
+    if (value?.status !== 200 || value.expires <= now() ||
+        !isExact(requestedPath, exactPath, true, value.body)) return;
+    const cast = Array.isArray(value.body.top_cast_credits) ? value.body.top_cast_credits.slice(0, 5) : [];
+    for (const credit of [value.body.director_credit, ...cast]) {
+      if (!Number.isSafeInteger(credit?.id) || credit.id < 1 || credit.canonical_path !== `/person/${credit.id}`) continue;
+      if ((personCreditProof.get(credit.canonical_path) ?? 0) >= value.expires) continue;
+      personCreditProof.delete(credit.canonical_path);
+      personCreditProof.set(credit.canonical_path, value.expires);
+      if (personCreditProof.size > maxPersonCreditProof) personCreditProof.delete(personCreditProof.keys().next().value);
+    }
+  }
+  function isVerifiedPersonCredit(path, time) {
+    if (!/^\/person\/\d+$/.test(path)) return false;
+    const expiry = personCreditProof.get(path);
+    if (expiry > time) return true;
+    personCreditProof.delete(path);
+    return false;
+  }
   const pending = new Map();
   const buckets = new Map();
   const admissionReports = new Map();
@@ -62,11 +90,15 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     // carved-out lane can assist freshly verified, non-editorial movie URLs
     // without letting their volume exhaust the editorial lane.
     const verificationCapacity = kind === 'detail' ? Math.floor(reservedCapacity / 4) : 0;
-    const laneCapacity = known ? reservedCapacity - verificationCapacity : verified ? verificationCapacity : 0;
+    const personCapacity = kind === 'metadata' ? Math.floor(reservedCapacity / 10) : Math.floor(verificationCapacity / 2);
+    const movieCapacity = kind === 'detail' ? verificationCapacity - personCapacity : 0;
+    const lane = known ? 'known' : verified;
+    const laneCapacity = known ? reservedCapacity - movieCapacity - personCapacity
+      : lane === 'verified-person' ? personCapacity : lane === 'verified-movie' ? movieCapacity : 0;
     const laneRate = laneCapacity ? rate * laneCapacity / capacity : 0;
     const sharedRate = rate - (rate * reservedCapacity / capacity || 0);
     const shared = refill(kind, time, capacity - reservedCapacity, sharedRate);
-    const reserved = laneCapacity ? refill(`${kind}:${known ? 'known' : 'verified'}`, time, laneCapacity, laneRate) : null;
+    const reserved = laneCapacity ? refill(`${kind}:${lane}`, time, laneCapacity, laneRate) : null;
     const available = kind === 'metadata'
       ? (reserved?.tokens >= 1 ? reserved : shared)
       : (shared.tokens >= 1 ? shared : reserved ?? shared);
@@ -113,7 +145,10 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const cacheKind = movieRequest ? kind : 'person';
     const key = `${cacheKind}:${req.path}`;
     const value = cache.get(key);
-    if (value && value.expires > now()) return send(res, value);
+    if (value && value.expires > now()) {
+      if (movieRequest) rememberPersonCredits(value, requestedPath, exactPath);
+      return send(res, value);
+    }
     const movieOffers = movieRequest && kind === 'detail';
     const metadata = !known && movieOffers ? cache.get(`metadata:${requestedPath}`) : null;
     // The same successful, still-fresh catalog record must explicitly have
@@ -125,25 +160,21 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       if (rich?.status === 200 && rich.expires > now() && rich.body.id === metadata.body.id
         && rich.body.canonical_slug === metadata.body.canonical_slug) return send(res, rich);
     }
-    const cachedIdPath = Number.isSafeInteger(value?.body?.id) && value.body.id > 0
-      ? `/movies/${value.body.id}`
-      : null;
-    const exactCachedFilm = cachedIdPath !== null &&
-      (requestedPath === cachedIdPath || exactPath === cachedIdPath ||
-        requestedPath === `/movies/resolve/${value.body.canonical_slug}`);
+    const verifiedPerson = !known && !movieRequest && isVerifiedPersonCredit(requestedPath, now());
+    const exactCachedRecord = isExact(requestedPath, exactPath, movieRequest, value?.body);
     // Only previously successful, bounded records survive overload. An
     // unconfirmed slug, 404, or overnight-expired detail cannot become content.
     const withinGrace = value?.status === 200 && value.expires + 6 * 3600000 > now();
-    const stale = withinGrace && (!movieOffers || exactCachedFilm) ? value : null;
+    const stale = withinGrace && ((movieRequest && !movieOffers) || exactCachedRecord) ? value : null;
     if (!withinGrace) cache.delete(key);
     if (pending.has(key)) {
       const result = await pending.get(key).operation;
       if (result) return send(res, result);
       if (stale && stale.expires + 6 * 3600000 > now()) return send(res, stale, true, movieOffers);
       // Do not start another lookup when the first upstream attempt failed.
-      return res.status(503).set('Cache-Control', 'no-store').set('Retry-After', '60').json({error:'Movie details temporarily unavailable'});
+      return res.status(503).set('Cache-Control', 'no-store').set('Retry-After', '60').json({error:movieRequest ? 'Movie details temporarily unavailable' : 'Filmography temporarily unavailable'});
     }
-    const retry = reserve(kind, shape, known, verified);
+    const retry = reserve(kind, shape, known, verifiedPerson ? 'verified-person' : verified ? 'verified-movie' : null);
     if (retry && stale) return send(res, stale, true, movieOffers);
     if (retry) return res.status(429).set('Cache-Control', 'no-store').set('Retry-After', String(retry)).json({error:'Please try again shortly', retry_after_seconds:retry});
     let settle;
@@ -151,10 +182,17 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     pending.set(key, { kind, operation });
     const originalJson = res.json;
     res.json = function(body) {
+      if (res.statusCode >= 500) {
+        pending.delete(key); settle(null);
+        res.json = originalJson;
+        if (stale && stale.expires + 6 * 3600000 > now()) return send(res, stale, true, movieOffers);
+        return res.set('Cache-Control', 'no-store').set('X-ReelBot-Catalog-Cache', 'MISS').json(body);
+      }
       let result = null;
       if ([200,404].includes(res.statusCode)) {
         result = { status: res.statusCode, body, expires: now() + (res.statusCode === 404 ? 300000 : ttl) };
         cache.set(key, result);
+        if (movieRequest) rememberPersonCredits(result, requestedPath, exactPath);
         // Reuse a successful movie payload across exact canonical and ID URLs,
         // but never reuse one view's data or budget for another view.
         if (res.statusCode === 200 && Number.isSafeInteger(body?.id) &&
@@ -164,11 +202,20 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
           if (movieRequest && kind === 'metadata' && (requestedPath === idPath || (requestedPath === slugPath && !knownPath))) {
             result.verifiedDetailPaths = requestedPath === slugPath ? [idPath, slugPath] : [idPath];
           }
-          cache.set(`${cacheKind}:${idPath}`, result);
-          // A title/year slug may refer to more than one film. A numeric
-          // detail response must never take over that slug from the resolver.
-          if (kind === 'metadata' || requestedPath === slugPath || directAliases.get(slugPath) === idPath) {
-            cache.set(`${cacheKind}:${slugPath}`, result);
+          const seedExact = (path) => {
+            const aliasKey = `${cacheKind}:${path}`;
+            const prior = cache.get(aliasKey);
+            if (aliasKey !== key && prior?.expires > now() &&
+                (prior.status === 404 || (prior.status === 200 && prior.body?.id !== body.id))) return;
+            cache.set(aliasKey, result);
+          };
+          seedExact(idPath);
+          const verifiedPersonCanonical = !movieRequest && requestedPath === idPath &&
+            res.locals?.verifiedPersonCanonicalSlug === body.canonical_slug;
+          // A movie title/year slug can collide. For a numeric person detail,
+          // only the resolver's explicit canonical proof or exact ID suffix is safe.
+          if (requestedPath === slugPath || directAliases.get(slugPath) === idPath || verifiedPersonCanonical) {
+            seedExact(slugPath);
           }
         }
         while (cache.size > maxEntries) cache.delete(cache.keys().next().value);

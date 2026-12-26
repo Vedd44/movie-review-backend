@@ -37,7 +37,7 @@ test('a full sitemap crawl fits the public metadata budget while detail remains 
 });
 test('numeric person redirects warm their canonical destination without another lookup',async t=>{
  const app=express();let calls=0;app.use(createCatalogProtection({metadataBurst:1,now:()=>0}));
- app.get('/person/:id',(req,res)=>{calls++;res.json({id:Number(req.params.id),canonical_slug:'fixture-person'});});
+ app.get('/person/:id',(req,res)=>{calls++;res.locals.verifiedPersonCanonicalSlug='fixture-person';res.json({id:Number(req.params.id),canonical_slug:'fixture-person'});});
  app.get('/people/resolve/:slug',(req,res)=>{calls++;res.json({id:1452046,canonical_slug:req.params.slug});});
  const server=app.listen(0);t.after(()=>server.close());const base=`http://127.0.0.1:${server.address().port}`;
  assert.equal((await fetch(base+'/person/1452046?view=metadata')).status,200);
@@ -120,7 +120,7 @@ test('coalesced failed lookup can use bounded stale metadata', async t => {
     const second = request('/movies/1?view=metadata');
     await new Promise(resolve => setTimeout(resolve, 30));
     unblock();
-    assert.equal((await first).status, 503);
+    const initial=await first; assert.equal(initial.status,200); assert.equal(initial.headers.get('x-reelbot-catalog-cache'),'STALE');
     const fallback = await second;
     assert.equal(fallback.status, 200);
     assert.equal(fallback.headers.get('x-reelbot-catalog-cache'), 'STALE');
@@ -370,11 +370,11 @@ test('fresh independently verified movie routes use a carved-out detail lane wit
   assert.equal(slug.status,200); assert.equal((await slug.json()).id,61);
   const numeric=await get('/movies/62');
   assert.equal(numeric.status,200); assert.equal((await numeric.json()).id,62);
-  assert.equal((await get('/movies/64')).status,200);
+  assert.equal((await get('/movies/64')).status,429);
   assert.equal((await get('/movies/63')).status,429);
   for(let id=80;id<89;id++) assert.equal((await get(`/movies/${id}`)).status,200);
   assert.equal((await get('/movies/89')).status,429);
-  assert.equal(attempts.filter(([,view])=>!view).length,60);
+  assert.equal(attempts.filter(([,view])=>!view).length,59); // The final reserved slot is for verified people.
 });
 
 test('expired metadata proof cannot qualify a movie detail request for the verified lane', async t=>{
@@ -389,4 +389,80 @@ test('expired metadata proof cannot qualify a movie detail request for the verif
   clock=51;
   assert.equal((await send('/movies/61')).status,429);
   assert.equal((await send('/movies/80')).status,200);
+});
+
+test("detail proofs from warm exact movie credits: preserve person and film reserves and exact slug authority",async t=>{
+ const app=express();let detailCalls=0; const aliases=Object.fromEntries(Array.from({length:12},(_,i)=>["/movies/resolve/approved-"+i+"-2026","/movies/"+(900+i)]));
+ app.use(createCatalogProtection({now:()=>0,aliases}));
+ function movie(r,s,id,canonical_slug){if(!r.query.view) detailCalls++;
+  s.json({id,canonical_slug,director_credit:{id:555,canonical_path:"/person/555"},top_cast_credits:[{id:556,canonical_path:"/person/556"},{id:557,canonical_path:"/person/888"}]});
+ }
+ app.get("/movies/:id",(r,s)=>movie(r,s,+r.params.id,"film-"+r.params.id+"-2026"));
+ app.get("/movies/resolve/:slug",(r,s)=>movie(r,s,+r.params.slug.split("-")[1],r.params.slug));
+ app.get("/person/:id",(r,s)=>{if(!r.query.view)detailCalls++;s.locals.verifiedPersonCanonicalSlug="same-name";s.json({id:+r.params.id,name:"Same Name",canonical_slug:"same-name",movie_credits:[{id:42}]});});
+ app.get("/people/resolve/:slug",(r,s)=>s.json({id:999,canonical_slug:r.params.slug}));
+ const server=app.listen(0);t.after(()=>server.close());const get=p=>fetch("http://127.0.0.1:"+server.address().port+p);
+ for(let i=61;i<=63;i++)assert.equal((await get("/movies/resolve/film-"+i+"-2026?view=metadata")).status,200);
+ for(let i=1;i<=48;i++)assert.equal((await get("/movies/"+i)).status,200);
+ for(const suffix of ["/people/resolve/same-name","/person/557","/person/888","/person/666"])assert.equal((await get(suffix)).status,429,suffix);
+ for(let i=61;i<=62;i++)assert.equal((await get("/movies/"+i)).status,200);
+ assert.equal((await get("/movies/63")).status,429);
+ const credited=await get("/person/555");assert.equal(credited.status,200);assert.equal((await credited.json()).id,555);
+ const canonical=await get("/people/resolve/same-name");assert.equal(canonical.headers.get("x-reelbot-catalog-cache"),"HIT");assert.equal((await canonical.json()).id,555);
+ assert.equal((await get("/person/556")).status,429);
+ for(let i=900;i<909;i++)assert.equal((await get("/movies/"+i)).status,200);
+ assert.equal((await get("/movies/909")).status,429);assert.equal(detailCalls,60);
+});
+test("credited person metadata rescue cannot expand budget or use unrouted names; expiry preserves no-store",async t=>{
+ let now=0,fail=false;const app=express();const aliases=Object.fromEntries(Array.from({length:10},(_,i)=>["/movies/resolve/known-"+i,"/movies/"+(91+i)]));
+ app.use(createCatalogProtection({now:()=>now,metadataBurst:100,metadataPerHour:1,ttl:50,aliases}));
+ app.get("/movies/:id",(r,s)=>s.json({id:+r.params.id,canonical_slug:"fixture-"+r.params.id+"-2026",director_credit:{id:700,canonical_path:"/person/700"} , top_cast_credits:[{id:701,canonical_path:"/person/701"}]}));
+ app.get("/person/:id",(r,s)=>s.set("Cache-Control","public, s-maxage=21600").status(fail?503:200).json(fail?{error:"fixture"}:{id:+r.params.id,canonical_slug:"fixture-person",movie_credits:[]}));
+ const srv=app.listen(0);t.after(()=>srv.close()); const get=p=>fetch("http://127.0.0.1:"+srv.address().port+p);
+ for(let i=1;i<=90;i++)assert.equal((await get("/movies/"+i+"?view=metadata")).status,200);
+ assert.equal((await get("/people/resolve/fixture-person?view=metadata")).status,429);
+ fail=true;
+ const failed=await get("/person/700?view=metadata");assert.equal(failed.status,503);assert.equal(failed.headers.get("cache-control"),"no-store");
+ assert.equal((await get("/person/701?view=metadata")).status,429);
+ now=51; assert.equal((await get("/person/700?view=metadata")).status,429);
+ for(let i=91;i<=99;i++)assert.equal((await get("/movies/"+i+"?view=metadata")).status,200);
+ assert.equal((await get("/movies/100?view=metadata")).status,429);
+});
+test("exact first upstream failure preserves stale rich core without providers; 404 overrides, unsourced slugs do not survive",async t=>{
+ let now=0,mode=200;const app=express();app.use(createCatalogProtection({now:()=>now,ttl:50,aliases:{}}));
+ const person=(r,s,id)=>s.set("Cache-Control","public, s-maxage=21600").status(mode).json(mode===200?{id,canonical_slug:"verified-name",movie_credits:[{id:8}]}:{error:"fixture"});
+ app.get("/person/:id",(r,s)=>person(r,s,+r.params.id));
+ app.get("/people/resolve/:slug",(r,s)=>person(r,s,5));
+ app.get("/movies/:id",(r,s)=>s.set("Cache-Control","public, s-maxage=21600").status(mode).json(mode===200?{id:+r.params.id,canonical_slug:"movie-five-2026",watch_providers:{region:"US"},availability_status:{ok:true},trailer:{key:"fixture"}}:{error:"fixture"}));
+ const srv=app.listen(0);t.after(()=>srv.close());const get=p=>fetch("http://127.0.0.1:"+srv.address().port+p);
+ await get("/person/5");await get("/people/resolve/other-name");await get("/movies/5");
+ now=51;mode=503;
+ const p=await get("/person/5");assert.equal(p.headers.get("x-reelbot-catalog-cache"),"STALE");assert.equal((await p.json()).movie_credits[0].id,8);
+ const alias=await get("/people/resolve/other-name");assert.equal(alias.status,503);assert.equal(alias.headers.get("cache-control"),"no-store");
+ const film=await get("/movies/5");assert.equal(film.headers.get("x-reelbot-catalog-cache"),"STALE");const body=await film.json();
+ assert.equal(body.watch_providers,null);assert.equal(body.availability_status,null);assert.equal(body.trailer.key,"fixture");
+ mode=404;assert.equal((await get("/person/5")).status,404);assert.equal((await get("/person/5")).status,404);
+ assert.equal((await get("/movies/5")).status,404);assert.equal((await get("/movies/5")).status,404);
+});
+
+test("alias seeds cannot overwrite active missing or other identities", async t => {
+ const app=express();app.use(createCatalogProtection({aliases:{}}));
+ app.get("/people/resolve/:slug",(req,res)=>req.params.slug==="missing-person"
+   ? res.status(404).json({error:"Person not found"}) : res.json({id:500,canonical_slug:"known-name"}));
+ app.get("/person/:id",(req,res)=>{
+   const id=Number(req.params.id), slug=id===501?"known-name":"missing-person";
+   res.locals.verifiedPersonCanonicalSlug=slug;
+   res.json({id,canonical_slug:slug});
+ });
+ app.get("/movies/:id",(req,res)=>res.json({id:Number(req.params.id),canonical_slug:"same-film-2026"}));
+ app.get("/movies/resolve/:slug",(req,res)=>res.json({id:600,canonical_slug:"same-film-2026"}));
+ const server=app.listen(0);t.after(()=>server.close());const url=p=>fetch("http://127.0.0.1:"+server.address().port+p);
+ assert.equal((await (await url("/people/resolve/known-name")).json()).id,500);
+ assert.equal((await url("/people/resolve/missing-person")).status,404);
+ assert.equal((await url("/person/501")).status,200);
+ assert.equal((await url("/person/502")).status,200);
+ assert.equal((await (await url("/people/resolve/known-name")).json()).id,500);
+ assert.equal((await url("/people/resolve/missing-person")).status,404);
+ assert.equal((await (await url("/movies/601?view=metadata")).json()).id,601);
+ assert.equal((await (await url("/movies/resolve/same-film-2026?view=metadata")).json()).id,600);
 });
