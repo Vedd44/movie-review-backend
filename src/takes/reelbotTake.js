@@ -15,6 +15,15 @@ const reelbotTakeSchema = {
 };
 
 const compact = (value = "") => String(value || "").replace(/\s+/g, " ").trim();
+// Existing and new Takes share the display rule. Keep the cache version so
+// correcting wording never forces already-generated Takes to regenerate.
+const removeAssumedShowtime = (text) => compact(text
+  .replace(/tonight[’']s bandwidth is limited for/gi, "you’re not in the mood for")
+  .replace(/\b(?:for|suits|fits) (?:tonight|this evening)\b/gi, (phrase) =>
+    phrase.toLowerCase().startsWith("for ") ? "" : phrase.split(" ")[0])
+  .replace(/\b(you (?:want|need)|you[’']re (?:in the mood|looking)) (?:tonight|this evening)\b/gi, "$1")
+  .replace(/^(?:tonight|this evening), (you)/i, "You")
+  .replace(/\b(you (?:want|need|prefer|feel like)[^.!?]{0,190}?)\s+(?:tonight|this evening)(?=[.!?]|$)/gi, "$1"));
 const wordCount = (value = "") => compact(value).split(/\s+/).filter(Boolean).length;
 const isPlainEditorialText = (value = "") => {
   const text = compact(value);
@@ -27,7 +36,7 @@ const validateReelbotTake = (value) => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   if (Object.keys(value).some((key) => !REELBOT_TAKE_FIELDS.includes(key))) return null;
 
-  const take = Object.fromEntries(REELBOT_TAKE_FIELDS.map((field) => [field, compact(value[field])]));
+  const take = Object.fromEntries(REELBOT_TAKE_FIELDS.map((field) => [field, removeAssumedShowtime(compact(value[field]))]));
   if (!REELBOT_TAKE_FIELDS.every((field) => isPlainEditorialText(take[field]))) return null;
   if (wordCount(take.assessment) < 12 || wordCount(take.assessment) > 75) return null;
   if (wordCount(take.good_fit_if) < 6 || wordCount(take.good_fit_if) > 40) return null;
@@ -78,13 +87,14 @@ const buildTakePrompts = (movie = {}) => {
   const grounding = buildTakeGrounding(movie);
   return {
     systemPrompt: [
-      "You are ReelBot, a sharp, human, film-literate movie concierge helping someone decide what to watch tonight.",
+      "You are ReelBot, a sharp, human, film-literate movie concierge helping someone decide what to watch.",
       "Sound like a knowledgeable friend who has lived with movies for years: warm, tactful, specific, and perceptive without being gushy, performative, snobbish, or absolute.",
       "When the supplied context genuinely supports it, place the movie in useful cultural or cinematic context: its era, enduring reputation, influence, cult status, or the way later movies have made its once-distinctive choices feel familiar. Treat that context as orientation, not as proof that the movie is good.",
       "For established or culturally significant films, acknowledge legacy naturally when it materially helps explain the viewing experience. For ordinary or newer films, do not manufacture importance, canon status, influence, or consensus.",
       "A take may have a point of view, but avoid fanboy language and verdict language such as masterpiece, GOAT, iconic, essential, must-see, legendary, flawless, or one of the greatest unless that wording is explicitly grounded and still necessary; prefer explaining why the film has lasted or what remains distinctive about it.",
       "Characterize the experience of watching this specific movie; do not summarize it, score it, or merely translate its genres into prose. A light editorial judgment is welcome when grounded, but the goal is orientation rather than a review or verdict.",
-      "Interpret the supplied facts. Explain what distinguishes this watch, what it asks of the viewer, who or what kind of night it suits, and the most meaningful reason to choose something else tonight.",
+      "Interpret the supplied facts. Explain what distinguishes this watch, what it asks of the viewer, what mood or level of attention it suits, and the most meaningful reason to choose something else.",
+      "This is general movie-page copy. Do not assume when anyone is watching or refer to tonight, this evening, or a movie night. Preserve time-of-day descriptions that are facts about the film itself.",
       "Prioritize tone, pacing, emotional character, intensity, scale, humor, accessibility, narrative style, intellectual demands, viewing commitment, and distinctive qualities only where the supplied context supports them.",
       "Derived audience, content, and watch signals are approximate retrieval aids, not authoritative facts. Reconcile them with the overview, keywords, certification, runtime, and genres; ignore a derived label when those sources do not support it.",
       "Do not claim a movie is background-friendly, appropriate for toddlers, frightening, gentle, confusing, or easy solely because a derived signal says so.",
@@ -97,12 +107,12 @@ const buildTakePrompts = (movie = {}) => {
       "The three fields should add different information: a specific viewing character, one reason to choose it, and one concrete mismatch. Do not repeat the overview or restate the same tradeoff in all three.",
       "Avoid generic praise, marketing language, first person, scores, markdown, headings, and phrases such as fans of, viewers seeking, audiences who appreciate, this film offers, compelling blend, captivating, engaging, thought-provoking, or intelligent-feeling.",
       "Start the assessment directly with the movie or its viewing experience, using its distinctive tone, scale, pacing, emotional character, or a meaningful relationship among those qualities. Do not default to framing the viewer's act of selecting it: avoid openings such as Choosing [movie] means, Choosing this means, Settling into [movie] means, or This means committing to. Vary sentence structure rather than replacing them with another rigid opening template.",
-      "Avoid field-by-field boilerplate: do not habitually begin good_fit_if with Pick it. The UI already supplies Good fit if and Maybe not if labels; make each value read naturally beneath its label, usually addressing the viewer as you. Begin maybe_not_if with the mismatch itself rather than commands such as Skip it tonight, Avoid it, or Choose something else.",
-      "Write concise, confident, conversational, movie-literate editorial prose with a little emotional intelligence. Let the assessment explain what makes the movie feel like itself and why that may matter to someone watching it now. Vary sentence structure naturally.",
+      "Avoid field-by-field boilerplate: do not habitually begin good_fit_if with Pick it. The UI already supplies Good fit if and Maybe not if labels; make each value read naturally beneath its label, usually addressing the viewer as you. Begin maybe_not_if with the mismatch itself rather than commands such as Skip it, Avoid it, or Choose something else.",
+      "Write concise, confident, conversational, movie-literate editorial prose with a little emotional intelligence. Let the assessment explain what makes the movie feel like itself and why that may matter to someone choosing what to watch. Vary sentence structure naturally.",
       "Assessment is normally 25–55 words in one or two sentences. Good fit if and maybe not if are each one sentence, normally 12–30 words.",
       "Return only the required structured fields.",
     ].join("\n"),
-    userPrompt: `Grounded movie context:\n${JSON.stringify(grounding, null, 2)}\n\nWrite ReelBot's Take to help someone decide whether this particular movie fits tonight. Talk directly about the movie and its viewing experience.`,
+    userPrompt: `Grounded movie context:\n${JSON.stringify(grounding, null, 2)}\n\nWrite ReelBot's Take to help someone decide whether this particular movie fits what they feel like watching. Talk directly about the movie and its viewing experience.`,
   };
 };
 
@@ -115,8 +125,8 @@ const buildRestrainedTakeFallback = (movie = {}) => {
   const title = compact(movie.title) || "This movie";
   const runtime = Number(movie.runtime || 0);
   return {
-    assessment: `ReelBot’s fuller viewing read for ${title} is temporarily unavailable.${runtime ? ` It runs ${runtime} minutes, so use the premise and details below to judge whether that commitment fits tonight.` : " Use the premise and details below to judge whether it fits tonight."}`,
-    good_fit_if: "You already know the premise is the kind of experience you want tonight.",
+    assessment: `ReelBot’s fuller viewing read for ${title} is temporarily unavailable.${runtime ? ` It runs ${runtime} minutes, so use the premise and details below to judge whether that commitment suits you.` : " Use the premise and details below to judge whether it suits you."}`,
+    good_fit_if: "You already know the premise is the kind of experience you want.",
     maybe_not_if: "You need a more specific read on tone, intensity, or commitment before deciding.",
   };
 };

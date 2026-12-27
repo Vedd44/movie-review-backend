@@ -3,6 +3,8 @@ const {
   REELBOT_TAKE_VERSION,
   validateReelbotTake,
   createReelbotTakeService,
+  buildTakeContextHash,
+  buildTakePrompts,
 } = require("../src/takes/reelbotTake");
 
 const movie = {
@@ -17,7 +19,7 @@ const movie = {
 const validTake = {
   assessment: "A warm, brisk family adventure whose comic complications keep returning to kindness, trust, and the pleasure of good company.",
   good_fit_if: "You want an upbeat shared watch with wit for adults and clarity for younger viewers.",
-  maybe_not_if: "You want sharp-edged conflict, adult cynicism, or a demanding dramatic experience tonight.",
+  maybe_not_if: "You want sharp-edged conflict, adult cynicism, or a demanding dramatic experience.",
 };
 
 const createMemoryStore = (rows = new Map()) => ({
@@ -74,11 +76,35 @@ const run = async () => {
   });
   assert.equal((await persistentHitService.getTake(movie)).source, "persistent_cache");
 
+  const oldHopeTake = {
+    ...validTake,
+    assessment: "The action takes place at night, and the darkness steadily narrows what the characters can see or trust.",
+    maybe_not_if: "You want a light, tidy monster movie, or tonight’s bandwidth is limited for sustained danger and a story that resists easy reassurance.",
+  };
+  const hope = { id: 123, title: "Hope" };
+  const oldHopeStore = createMemoryStore(new Map([
+    [`${hope.id}:${REELBOT_TAKE_VERSION}`, {
+      context_hash: buildTakeContextHash(hope), take: oldHopeTake,
+    }],
+  ]));
+  let hopeGenerations = 0;
+  const hopeService = createReelbotTakeService({
+    persistentStore: oldHopeStore,
+    generateTake: async () => { hopeGenerations += 1; return validTake; },
+  });
+  const hopeResult = await hopeService.getTake(hope);
+  assert.equal(hopeResult.source, "persistent_cache");
+  assert.equal(hopeGenerations, 0);
+  assert.equal(hopeResult.take.assessment, oldHopeTake.assessment);
+  assert.equal(hopeResult.take.maybe_not_if, "You want a light, tidy monster movie, or you’re not in the mood for sustained danger and a story that resists easy reassurance.");
+  assert.doesNotMatch(buildTakePrompts(hope).userPrompt, /tonight|this evening/i);
+
   const failure = await createReelbotTakeService({
     generateTake: async () => { throw new Error("provider unavailable"); },
   }).getTake(movie);
   assert.equal(failure.source, "fallback");
   assert.match(failure.take.assessment, /temporarily unavailable/i);
+  assert.doesNotMatch(JSON.stringify(failure.take), /tonight|this evening/i);
 
   const malformed = await createReelbotTakeService({
     generateTake: async () => ({ assessment: "Generic." }),
