@@ -536,7 +536,7 @@ test("completed outcome logs distinguish successes, cache reuse and denials with
  assert.deepEqual(reports,[]);
  time=60000;
  await request('/movies/1?unused=not-logged');
- assert.deepEqual(reports,[{elapsedMs:60000,counts:{'detail:movie_id':{success:3,limited:1,missing:0,unavailable:0,other:0,freshCache:2,staleCache:0,verifiedNavigation:0}}}]);
+ assert.deepEqual(reports,[{elapsedMs:60000,counts:{'detail:movie_id':{success:3,limited:1,missing:0,unavailable:0,other:0,freshCache:2,staleCache:0,verifiedNavigation:0}},ingress:{'detail:movie_id':{'unmarked-http-client':{total:4,limited:1}}}}]);
 });
 
 test("mixed catalog churn does not evict a repeatedly read actor or extend its TTL", async t=>{

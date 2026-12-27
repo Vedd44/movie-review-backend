@@ -1,3 +1,4 @@
+const {catalogIngress} = require('./catalogIngress');
 const {createDurableBoundary} = require('./catalogDurable');
 const catalogAliases = require('../catalogAliases.json');
 // IDs verified against the public canonical ReelBot records. Keep these
@@ -78,13 +79,18 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
   const buckets = new Map();
   const admissionReports = new Map();
   const outcomes = {};
+  const ingress = {};
   let outcomeStart = now();
-  function noteOutcome(kind, shape, status, cacheStatus, discoveryProof, time) {
+  function noteOutcome(kind, shape, status, cacheStatus, discoveryProof, channel, time) {
     if (!reportOutcomes) return;
     const key = `${kind}:${shape}`;
     const counters = outcomes[key] ||= {success:0, limited:0, missing:0, unavailable:0, other:0, freshCache:0, staleCache:0, verifiedNavigation:0};
     const outcome = status === 200 ? 'success' : status === 429 ? 'limited' : status === 404 ? 'missing' : status >= 500 ? 'unavailable' : 'other';
     counters[outcome]++;
+    const channels = ingress[key] ||= {};
+    const source = channels[channel] ||= {total:0, limited:0};
+    source.total++;
+    if (status === 429) source.limited++;
     if (cacheStatus === 'HIT') counters.freshCache++;
     if (cacheStatus === 'DURABLE') counters.durableCache = (counters.durableCache || 0) + 1;
     if (cacheStatus === 'STALE') counters.staleCache++;
@@ -94,7 +100,9 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     outcomeStart = time;
     const counts = Object.fromEntries(Object.entries(outcomes));
     for (const name of Object.keys(outcomes)) delete outcomes[name];
-    try { reportOutcomes({elapsedMs, counts}); } catch (_) { /* Diagnostic only. */ }
+    const ingressCounts = Object.fromEntries(Object.entries(ingress));
+    for (const name of Object.keys(ingress)) delete ingress[name];
+    try { reportOutcomes({elapsedMs, counts, ingress: ingressCounts}); } catch (_) { /* Diagnostic only. */ }
   }
   function noteAdmissionLimit(kind, reason, pendingCount, detailPending, shape, time) {
     if (!reportLimited) return;
@@ -188,9 +196,12 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const movieRequest = req.path.startsWith('/movies/');
     const shape = `${movieRequest ? 'movie' : 'person'}_${requestedPath.includes('/resolve/') ? 'slug' : 'id'}`;
     const discoveryProof = !known && hasProof(movieRequest ? movieDiscoveryProof : personCreditProof, requestedPath, now());
-    if (reportOutcomes) res.once('finish', () => {
-      noteOutcome(kind, shape, res.statusCode, res.getHeader('X-ReelBot-Catalog-Cache'), discoveryProof, now());
-    });
+    if (reportOutcomes) {
+      const channel = catalogIngress(req.headers);
+      res.once('finish', () => {
+        noteOutcome(kind, shape, res.statusCode, res.getHeader('X-ReelBot-Catalog-Cache'), discoveryProof, channel, now());
+      });
+    }
     // The two person routes/views return the same public profile. A novel
     // request still consumes its original view budget; only reuse is shared.
     const cacheKind = movieRequest ? kind : 'person';
