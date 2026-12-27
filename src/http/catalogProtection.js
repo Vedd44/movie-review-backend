@@ -1,3 +1,4 @@
+const {createDurableBoundary} = require('./catalogDurable');
 const catalogAliases = require('../catalogAliases.json');
 // IDs verified against the public canonical ReelBot records. Keep these
 // exact-only; a same-title request with a different year is not this record.
@@ -16,7 +17,8 @@ const exactRecoveryAliases = {
 // Public metadata has its own capacity for a full ~4,000-page sitemap crawl;
 // interactive detail reads retain the smaller budget and concurrency protection.
 function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 * 3600000,
-  metadataPerHour = 6000, detailPerHour = 1200, burst = 60, metadataBurst = 6000, maxPending = 20, metadataReserved = 4, aliases = catalogAliases, exactAliases = aliases === catalogAliases ? exactRecoveryAliases : {}, reportLimited = null, reportOutcomes = null } = {}) {
+  metadataPerHour = 6000, detailPerHour = 1200, burst = 60, metadataBurst = 6000, maxPending = 20, metadataReserved = 4, aliases = catalogAliases, exactAliases = aliases === catalogAliases ? exactRecoveryAliases : {}, reportLimited = null, reportOutcomes = null, durableStore = null, durableOptions = {} } = {}) {
+  const durable = createDurableBoundary(durableStore, {...durableOptions, now});
   const movieTitleAliases = new Map();
   for (const [path, target] of Object.entries(aliases)) {
     if (!path.startsWith('/movies/resolve/')) continue;
@@ -84,6 +86,7 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const outcome = status === 200 ? 'success' : status === 429 ? 'limited' : status === 404 ? 'missing' : status >= 500 ? 'unavailable' : 'other';
     counters[outcome]++;
     if (cacheStatus === 'HIT') counters.freshCache++;
+    if (cacheStatus === 'DURABLE') counters.durableCache = (counters.durableCache || 0) + 1;
     if (cacheStatus === 'STALE') counters.staleCache++;
     if (discoveryProof && status === 200) counters.verifiedNavigation++;
     if (time - outcomeStart < 60_000) return;
@@ -152,7 +155,12 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     available.tokens -= 1;
     return 0;
   }
+  function sendDurable(res,value,stale=false) {
+    return res.status(value.status).set('Cache-Control','no-store')
+      .set('X-ReelBot-Catalog-Cache',stale?'STALE':'DURABLE').json(value.body);
+  }
   function send(res, value, stale = false, omitMovieOffers = false) {
+    if(value.durable) return sendDurable(res,value,stale);
     res.set('Cache-Control', stale ? 'public, max-age=0, s-maxage=60' : value.status === 200
       ? 'public, max-age=0, s-maxage=21600, stale-while-revalidate=3600'
       : 'public, max-age=0, s-maxage=300');
@@ -187,7 +195,10 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     // request still consumes its original view budget; only reuse is shared.
     const cacheKind = movieRequest ? kind : 'person';
     const key = `${cacheKind}:${req.path}`;
-    const value = cache.get(key);
+    let value = cache.get(key);
+    if (value?.durable && value.expires <= now()) {
+      cache.delete(key);value=null;
+    }
     if (value && value.expires > now()) {
       // Keep frequently read public records ahead of one-off discoveries.
       // Reorder only; the same entry keeps its absolute expiry and grace.
@@ -224,8 +235,34 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       // Do not start another lookup when the first upstream attempt failed.
       return res.status(503).set('Cache-Control', 'no-store').set('Retry-After', '60').json({error:movieRequest ? 'Movie details temporarily unavailable' : 'Filmography temporarily unavailable'});
     }
+    // Durable records are eligible only for exact keys. A full movie record
+    // is a fallback, not a substitute for a fresh lookup of current offers.
+    const storeRead = !value && (!knownPath || exactPath) && durable?.read(key,{priority:known || discoveryProof});
+    const persisted = storeRead ? await storeRead : null;
+    if (res.destroyed) return;
+    const local=storeRead ? cache.get(key) : null;
+    if (local?.expires > now() && (!persisted || local.observedAt>persisted.observedAt ||
+        (local.observedAt===persisted.observedAt && (local.status===404 || persisted.status===200)))) {
+      return send(res,local);
+    }
+    if (persisted && (persisted.status === 404 || !movieOffers)) {
+      // Brief exact-key memo only. It never extends the store's absolute
+      // expiry, seeds aliases, or qualifies for the ordinary RAM grace.
+      cache.set(key,{...persisted,durable:true,expires:Math.min(persisted.expires,now()+30000)});
+      while (cache.size > maxEntries) cache.delete(cache.keys().next().value);
+      return sendDurable(res,persisted);
+    }
+    // Awaiting a store may let another request claim origin work; do not
+    // bypass the existing request coalescer.
+    if (storeRead && pending.has(key)) {
+      const result=await pending.get(key).operation;
+      if (result) return send(res,result);
+      if (persisted) return sendDurable(res,persisted,true);
+      return res.status(503).set('Cache-Control','no-store').set('Retry-After','60').json({error:'Catalog temporarily unavailable'});
+    }
+    const fallback = stale || persisted;
     const retry = reserve(kind, shape, known, verifiedPerson ? 'verified-person' : (verified || discoveredMovie) ? 'verified-movie' : null);
-    if (retry && stale) return send(res, stale, true, movieOffers);
+    if (retry && fallback) return fallback === persisted ? sendDurable(res,persisted,true) : send(res,fallback,true,movieOffers);
     if (retry) return res.status(429).set('Cache-Control', 'no-store').set('Retry-After', String(retry)).json({error:'Please try again shortly', retry_after_seconds:retry});
     let settle;
     const operation = new Promise(resolve => { settle = resolve; });
@@ -235,13 +272,14 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       if (res.statusCode >= 500) {
         pending.delete(key); settle(null);
         res.json = originalJson;
-        if (stale && stale.expires + 6 * 3600000 > now()) return send(res, stale, true, movieOffers);
+        if (fallback && (fallback === stale ? fallback.expires + 6 * 3600000 : fallback.expires) > now()) return fallback === persisted ? sendDurable(res,persisted,true) : send(res,fallback,true,movieOffers);
         return res.set('Cache-Control', 'no-store').set('X-ReelBot-Catalog-Cache', 'MISS').json(body);
       }
       let result = null;
       if ([200,404].includes(res.statusCode)) {
-        result = { status: res.statusCode, body, expires: now() + (res.statusCode === 404 ? 300000 : ttl) };
+        result = { status: res.statusCode, body, observedAt:now(), expires: now() + (res.statusCode === 404 ? 300000 : ttl) };
         cache.set(key, result);
+        if (!knownPath || exactPath) durable?.write(key,res.statusCode,body,ttl);
         if (movieRequest) rememberPersonCredits(result, requestedPath, exactPath);
         // Reuse a successful movie payload across exact canonical and ID URLs,
         // but never reuse one view's data or budget for another view.
@@ -260,6 +298,10 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
             cache.set(aliasKey, result);
           };
           seedExact(idPath);
+          const numericKey = cacheKind+':'+idPath;
+          if (key !== numericKey && !knownPath && requestedPath === slugPath) {
+            durable?.write(numericKey,200,body,ttl);
+          }
           const verifiedPersonCanonical = !movieRequest && requestedPath === idPath &&
             res.locals?.verifiedPersonCanonicalSlug === body.canonical_slug;
           // A movie title/year slug can collide. For a numeric person detail,

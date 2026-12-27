@@ -14,6 +14,7 @@ const axios = require("axios");
 const cors = require("cors");
 const compression = require("compression");
 const { createCatalogProtection } = require("./src/http/catalogProtection");
+const { createCatalogDurableSupabase } = require("./src/http/catalogDurableSupabase");
 const { parseReelbotIntent, isIntentSnapshotValid, detectTimeConstraint } = require("./ai/intentParser");
 const { repairLegacyAudienceSnapshot } = require("./ai/intentSnapshotAudience");
 const { canUseKnownFilmMoodDiscovery } = require("./ai/mildScareProfile");
@@ -406,6 +407,10 @@ app.use(cors());
 // Compression skips streaming responses so recommendation progress remains immediate.
 app.use(compression({ filter: (req, res) => !String(res.getHeader("Content-Type") || "").includes("text/event-stream") && compression.filter(req, res) }));
 const catalogProtection = createCatalogProtection({
+  durableStore: createCatalogDurableSupabase({
+    enabled: process.env.REELBOT_DURABLE_CATALOG_CACHE === "1",
+    baseUrl: SUPABASE_URL, serviceKey: SUPABASE_SERVICE_ROLE_KEY, httpClient: axios,
+  }),
   reportLimited: report => console.warn("catalog_admission_limited", JSON.stringify(report)),
   reportOutcomes: report => console.info("catalog_request_outcomes", JSON.stringify(report)),
 });
