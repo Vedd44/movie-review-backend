@@ -158,10 +158,19 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       noteAdmissionLimit(kind, tokensExhausted ? (concurrencyExhausted ? 'both' : 'tokens') : 'concurrency', pending.size, detailPending, shape, time);
       const sharedWait = (1 - shared.tokens) / sharedRate;
       const reservedWait = reserved ? (1 - reserved.tokens) / laneRate : Infinity;
-      return Math.max(1, Math.ceil(Math.min(sharedWait, reservedWait) / 1000));
+      return { seconds: Math.max(1, Math.ceil(Math.min(sharedWait, reservedWait) / 1000)), tokensExhausted };
     }
     available.tokens -= 1;
-    return 0;
+    return null;
+  }
+  function projectPublicMovieFacts(body) {
+    const fields = ['id','title','canonical_slug','release_date','release_year','runtime','description',
+      'genre_names','rating','certification','director','director_credit','top_cast','top_cast_credits','poster_path','backdrop_path'];
+    const preview = Object.fromEntries(fields.filter(k=>Object.hasOwn(body,k)).map(k=>[k,body[k]]));
+    const toNumericCredit = ({canonical_slug, ...person}) => ({ ...person, canonical_path: `/person/${person.id}` });
+    if (preview.director_credit?.id) preview.director_credit = toNumericCredit(preview.director_credit);
+    if (Array.isArray(preview.top_cast_credits)) preview.top_cast_credits = preview.top_cast_credits.filter(p=>p?.id).map(toNumericCredit);
+    return preview;
   }
   function sendDurable(res,value,stale=false) {
     return res.status(value.status).set('Cache-Control','no-store')
@@ -220,6 +229,15 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
       if (movieRequest) rememberPersonCredits(value, requestedPath, exactPath);
       return send(res, value);
     }
+    if (movieRequest && kind === 'metadata') {
+      const rich = cache.get(`detail:${req.path}`);
+      // Reuse the exact already-fresh record, never guessed aliases, 404s,
+      // stale offers or a second live provider request.
+      if (rich?.status === 200 && rich.expires > now() && isExact(requestedPath, exactPath, true, rich.body)) {
+        rememberPersonCredits(rich, requestedPath, exactPath);
+        return send(res,{...rich,body:projectPublicMovieFacts(rich.body)});
+      }
+    }
     const movieOffers = movieRequest && kind === 'detail';
     const metadata = !known && movieOffers ? cache.get(`metadata:${requestedPath}`) : null;
     // The same successful, still-fresh catalog record must explicitly have
@@ -274,7 +292,12 @@ function createCatalogProtection({ now = Date.now, maxEntries = 12000, ttl = 6 *
     const fallback = stale || persisted;
     const retry = reserve(kind, shape, known, verifiedPerson ? 'verified-person' : (verified || discoveredMovie) ? 'verified-movie' : null);
     if (retry && fallback) return fallback === persisted ? sendDurable(res,persisted,true) : send(res,fallback,true,movieOffers);
-    if (retry) return res.status(429).set('Cache-Control', 'no-store').set('Retry-After', String(retry)).json({error:'Please try again shortly', retry_after_seconds:retry});
+    if (retry) {
+      // A short refill delay is not evidence that automatic retries will help
+      // while callers are competing for a depleted shared budget.
+      if (retry.tokensExhausted) res.set('X-ReelBot-Catalog-Admissibility', 'token-limited');
+      return res.status(429).set('Cache-Control', 'no-store').set('Retry-After', String(retry.seconds)).json({error:'Please try again shortly', retry_after_seconds:retry.seconds, ...(retry.tokensExhausted ? {catalog_limit:'tokens'} : {})});
+    }
     let settle;
     const operation = new Promise(resolve => { settle = resolve; });
     pending.set(key, { kind, operation });

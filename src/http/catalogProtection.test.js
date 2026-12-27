@@ -92,7 +92,7 @@ test('retry hint preserves a long admission delay without relaxing the limit', a
  assert.equal((await request('/movies/1')).status,200);
  const denied=await request('/movies/2');
  assert.equal(denied.status,429);assert.equal(denied.headers.get('retry-after'),'60');
- assert.deepEqual(await denied.json(),{error:'Please try again shortly',retry_after_seconds:60});
+ assert.deepEqual(await denied.json(),{error:'Please try again shortly',retry_after_seconds:60,catalog_limit:'tokens'});
  assert.equal((await request('/movies/2')).status,429);
  assert.equal((await request('/movies/1')).status,200);
 });
@@ -165,7 +165,7 @@ test('limited requests retain the same response and emit bounded non-identifying
  clock=60_000;
  const denied=await request('/movies/3');
  assert.equal(denied.status,429);
- assert.deepEqual(await denied.json(),{error:'Please try again shortly',retry_after_seconds:3540});
+ assert.deepEqual(await denied.json(),{error:'Please try again shortly',retry_after_seconds:3540,catalog_limit:'tokens'});
  assert.deepEqual(events,[
   {kind:'detail',reason:'tokens',count:1,pending:0,detailPending:0,routeMix:{movie_id:1}},
   {kind:'detail',reason:'tokens',count:2,pending:0,detailPending:0,routeMix:{movie_id:2}},
@@ -308,7 +308,7 @@ test('cold exact catalog routes still work when novel URLs exhaust shared tokens
   const server=app.listen(0);t.after(()=>server.close());const base=`http://127.0.0.1:${server.address().port}`;
   const request=path=>fetch(base+path);
   for(let id=1;id<=8;id++) assert.equal((await request('/movies/'+id)).status,200);
-  for(let id=1;id<=9;id++) assert.equal((await request('/movies/'+id+'?view=metadata')).status,200);
+  for(let id=31;id<=39;id++) assert.equal((await request('/movies/'+id+'?view=metadata')).status,200);
   assert.equal((await request('/movies/19')).status,429);
   const wrongYear=await request('/movies/resolve/rope-2025');
   assert.equal(wrongYear.status,429); // No reserve and no rewrite to Rope (1948).
@@ -558,4 +558,36 @@ test("mixed catalog churn does not evict a repeatedly read actor or extend its T
  now=61+6*3600*1000;
  const afterGrace=await get('/person/50');
  assert.notEqual(afterGrace.headers.get('x-reelbot-catalog-cache'),'HIT','read promotion must not extend freshness');
+});
+
+test('known token exhaustion marks terminal 429 without altering cache or retry delay', async t => {
+  const get=await fixture(t,{now:()=>0,burst:1,detailPerHour:3600},(req,res)=>res.json({id:Number(req.params.id)}));
+  assert.equal((await get('/movies/1')).headers.get('x-reelbot-catalog-admissibility'),null);
+  const blocked=await get('/movies/2');
+  assert.equal(blocked.status,429);
+  assert.equal(blocked.headers.get('retry-after'),'1');
+  assert.equal(blocked.headers.get('cache-control'),'no-store');
+  assert.equal(blocked.headers.get('x-reelbot-catalog-admissibility'),'token-limited');
+  assert.equal((await get('/movies/1')).status,200);
+});
+
+test('fresh exact movie detail serves only safe metadata before admission', async t => {
+  let reads=0;
+  const get=await fixture(t,{now:()=>0,burst:5,metadataBurst:1,metadataPerHour:1},(req,res)=>{
+    reads++;
+    res.json({id:Number(req.params.id),title:'Film '+req.params.id,canonical_slug:'film-'+req.params.id,
+      description:'Synopsis',director_credit:{id:19,name:'Director',canonical_slug:'director'},
+      watch_providers:{US:{flat:true}},reviews:['private-to-rich-view']});
+  });
+  assert.equal((await get('/movies/1?view=metadata')).status,200);
+  assert.equal((await get('/movies/2')).status,200);
+  const reused=await get('/movies/2?view=metadata');
+  assert.equal(reused.status,200);
+  const b=await reused.json();
+  assert.equal(b.id,2);assert.equal(b.description,'Synopsis');
+  assert.equal(b.director_credit.canonical_path,'/person/19');
+  assert.equal(b.director_credit.canonical_slug,undefined);
+  assert.equal(b.watch_providers,undefined);assert.equal(b.reviews,undefined);
+  assert.equal(reads,2);
+  assert.equal((await get('/movies/3?view=metadata')).status,429);
 });
